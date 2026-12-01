@@ -54,8 +54,12 @@ try {
     if (($hits -join '|') -ne ($reference -join '|') -or $hits[-1] -ne '6') {
         throw 'Expected six matches from the scattered keys.'
     }
-    if (!(Invoke-Query "EXPLAIN ANALYZE $scattered" | Select-String 'B\+ Tree Scan.*index_probes=5 decoded_rows=6')) {
-        throw 'Expected five distinct index probes and only six decoded rows.'
+    if (!(Invoke-Query "EXPLAIN ANALYZE $scattered" | Select-String 'Index Only Scan.*data_pages=0.*index_probes=5 decoded_rows=0')) {
+        throw 'Expected five index probes and no table reads for the covered count.'
+    }
+    $withResidual = $scattered.TrimEnd(';') + ' AND amount > 0;'
+    if (!(Invoke-Query "EXPLAIN ANALYZE $withResidual" | Select-String 'B\+ Tree Scan.*index_probes=5 decoded_rows=6')) {
+        throw 'Expected row-level lookup for a filter needing another column.'
     }
     Invoke-Query 'INSERT INTO orders VALUES (5001, 400);'
     Invoke-Query 'UPDATE orders SET id = 5004 WHERE id = 5001 AND amount = 100;'

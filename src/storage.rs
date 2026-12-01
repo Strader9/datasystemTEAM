@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -207,7 +207,7 @@ impl Store {
 
     pub fn scan(&self, table: &str, ranges: IndexRanges) -> Result<Scan> {
         let mut rows = Vec::new();
-        self.visit(table, ranges, &mut |row| {
+        self.visit(table, ranges, None, &mut |row| {
             rows.push(row);
             Ok(())
         })?;
@@ -222,6 +222,7 @@ impl Store {
         &self,
         table: &str,
         ranges: IndexRanges,
+        covered: Option<(usize, usize)>,
         emit: &mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<ScanStats> {
         let mut scan = ScanStats::default();
@@ -235,7 +236,13 @@ impl Store {
         };
         for (column, bounds) in ranges {
             use crate::index::Lookup;
-            match crate::index::lookup(&self.index_path(table, column), count, &bounds)? {
+            let coverage = covered.filter(|&(indexed, _)| indexed == column);
+            match crate::index::lookup(
+                &self.index_path(table, column),
+                count,
+                &bounds,
+                coverage.is_some(),
+            )? {
                 Lookup::Unavailable => continue,
                 Lookup::ScanTable { reads } => {
                     scan.index_pages = reads;
@@ -243,9 +250,26 @@ impl Store {
                     scan.index_fallback = true;
                     break;
                 }
-                Lookup::Found { pages, reads } => {
+                Lookup::Found {
+                    pages,
+                    reads,
+                    index_only,
+                } => {
                     scan.index_pages = reads;
                     scan.index_probes = bounds.len();
+                    if index_only {
+                        let (column, width) = coverage.expect("covering column requested");
+                        scan.index_only = true;
+                        for offsets in pages.into_values() {
+                            for key in offsets.into_values() {
+                                let mut row = vec![Value::Null; width];
+                                row[column] = Value::Int(key);
+                                scan.rows += 1;
+                                emit(row)?;
+                            }
+                        }
+                        return Ok(scan);
+                    }
                     for (id, offsets) in pages {
                         let selected = (!offsets.is_empty()).then_some(&offsets);
                         for (_, row) in read_page(&mut file, id, selected)? {
@@ -281,12 +305,13 @@ pub struct ScanStats {
     pub index_pages: u64,
     pub index_probes: usize,
     pub index_fallback: bool,
+    pub index_only: bool,
 }
 
 fn read_page(
     file: &mut File,
     id: u64,
-    selected: Option<&BTreeSet<usize>>,
+    selected: Option<&BTreeMap<usize, i64>>,
 ) -> Result<Vec<(usize, Row)>> {
     let mut page = [0; PAGE_SIZE];
     file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
@@ -297,7 +322,7 @@ fn read_page(
     }
     let mut rows = Vec::new();
     if let Some(offsets) = selected {
-        for &offset in offsets {
+        for &offset in offsets.keys() {
             let range = record_range(&page[..end], offset)?;
             rows.push((offset, serde_json::from_slice(&page[range])?));
         }

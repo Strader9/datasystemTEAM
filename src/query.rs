@@ -29,6 +29,13 @@ impl Scalar {
             Self::Literal(Value::Null) => unreachable!("NULL is only an aggregate result"),
         }
     }
+    fn covered_by(&self, column: usize) -> bool {
+        match self {
+            Self::Column(index) => *index == column,
+            Self::Literal(_) => true,
+        }
+    }
+
     fn get<'a>(&'a self, row: &'a Row) -> &'a Value {
         match self {
             Self::Column(index) => &row[*index],
@@ -149,6 +156,14 @@ impl Predicate {
                 Vec::new()
             },
         );
+    }
+
+    fn covered_by(&self, column: usize) -> bool {
+        match self {
+            Self::Compare(a, _, b) => a.covered_by(column) && b.covered_by(column),
+            Self::In(subject, _, _) => subject.covered_by(column),
+            Self::And(a, b) | Self::Or(a, b) => a.covered_by(column) && b.covered_by(column),
+        }
     }
 
     fn matches(&self, row: &Row) -> Result<bool> {
@@ -404,6 +419,8 @@ impl Stats {
     fn scan(table: &str, scan: &crate::storage::ScanStats) -> Self {
         let name = if scan.index_fallback {
             "Sequential Scan (index cost fallback)"
+        } else if scan.index_only {
+            "Index Only Scan"
         } else if scan.index_pages == 0 {
             "Sequential Scan"
         } else {
@@ -412,7 +429,11 @@ impl Stats {
         Self {
             detail: format!(
                 "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={} decoded_rows={}",
-                scan.rows, scan.data_pages, scan.index_pages, scan.index_probes, scan.rows
+                scan.rows,
+                scan.data_pages,
+                scan.index_pages,
+                scan.index_probes,
+                if scan.index_only { 0 } else { scan.rows }
             ),
             children: Vec::new(),
         }
@@ -473,6 +494,7 @@ pub fn execute(
     let mut plan = Plan::Scan {
         table,
         ranges: BTreeMap::new(),
+        covered: None,
     };
     for join in &source.joins {
         let JoinOperator::Inner(JoinConstraint::On(Expr::BinaryOp {
@@ -563,6 +585,25 @@ pub fn execute(
             .collect::<Result<Vec<_>>>()?,
         _ => return Err("unsupported GROUP BY clause".into()),
     };
+    if let Plan::Scan {
+        ranges, covered, ..
+    } = &mut plan
+    {
+        *covered = ranges
+            .keys()
+            .copied()
+            .find(|&column| {
+                filter
+                    .as_ref()
+                    .is_none_or(|predicate| predicate.covered_by(column))
+                    && group_keys.iter().all(|key| key.covered_by(column))
+                    && output.iter().all(|item| match item {
+                        Output::Scalar(expr) | Output::Sum(expr) => expr.covered_by(column),
+                        Output::Count => true,
+                    })
+            })
+            .map(|column| (column, fields.len()));
+    }
     let aggregate =
         !group_keys.is_empty() || output.iter().any(|item| !matches!(item, Output::Scalar(_)));
     if aggregate {
@@ -761,6 +802,7 @@ enum Plan {
     Scan {
         table: String,
         ranges: IndexRanges,
+        covered: Option<(usize, usize)>,
     },
     Join {
         left: Box<Plan>,
@@ -772,10 +814,18 @@ enum Plan {
 impl Plan {
     fn run(self, store: &Store, budget: usize, emit: &mut crate::join::Emit<'_>) -> Result<Stats> {
         let Self::Join { left, right, keys } = self else {
-            let Self::Scan { table, ranges } = self else {
+            let Self::Scan {
+                table,
+                ranges,
+                covered,
+            } = self
+            else {
                 unreachable!()
             };
-            return Ok(Stats::scan(&table, &store.visit(&table, ranges, emit)?));
+            return Ok(Stats::scan(
+                &table,
+                &store.visit(&table, ranges, covered, emit)?,
+            ));
         };
 
         let mut left_stats = None;
@@ -783,7 +833,7 @@ impl Plan {
         let mut input = 0;
         let mut output = 0;
         let mut read_right = |emit: &mut crate::join::Emit<'_>| {
-            let stats = store.visit(&right, BTreeMap::new(), emit)?;
+            let stats = store.visit(&right, BTreeMap::new(), None, emit)?;
             input += stats.rows;
             right_stats = Some(Stats::scan(&right, &stats));
             Ok(())

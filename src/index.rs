@@ -1,5 +1,5 @@
 use crate::storage::{PAGE_SIZE, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -9,7 +9,7 @@ const CAPACITY: usize = (PAGE_SIZE - HEADER) / 16;
 const MAGIC: &[u8; 8] = b"DBBPT002";
 const LEGACY_MAGIC: &[u8; 8] = b"DBBPT001";
 
-pub type PageHits = BTreeMap<u64, BTreeSet<usize>>;
+pub type PageHits = BTreeMap<u64, BTreeMap<usize, i64>>;
 
 pub fn record_pointer(page: u64, offset: usize) -> Result<u64> {
     if !(2..PAGE_SIZE).contains(&offset) {
@@ -96,11 +96,22 @@ fn write_node(file: &mut File, leaf: bool, next: u64, entries: &[(i64, u64)]) ->
 
 pub enum Lookup {
     Unavailable,
-    Found { pages: PageHits, reads: u64 },
-    ScanTable { reads: u64 },
+    Found {
+        pages: PageHits,
+        reads: u64,
+        index_only: bool,
+    },
+    ScanTable {
+        reads: u64,
+    },
 }
 
-pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Lookup> {
+pub fn lookup(
+    path: &Path,
+    data_pages: u64,
+    ranges: &[(i64, i64)],
+    covering: bool,
+) -> Result<Lookup> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -118,6 +129,8 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
         return Ok(Lookup::Unavailable);
     }
 
+    let index_only = covering && !legacy;
+
     // Indexes built before key bounds were stored have a zero marker.
     if header[24] == 1 {
         let min = i64::from_le_bytes(header[25..33].try_into().unwrap());
@@ -126,7 +139,7 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
             .get(ranges.partition_point(|&(_, high)| high < min)..)
             .and_then(|candidates| candidates.first());
         match relevant {
-            Some(&(low, high)) if low <= min && high >= max => {
+            Some(&(low, high)) if !index_only && low <= min && high >= max => {
                 return Ok(Lookup::ScanTable { reads: 1 });
             }
             Some(&(low, _)) if low <= max => {}
@@ -134,6 +147,7 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
                 return Ok(Lookup::Found {
                     pages: BTreeMap::new(),
                     reads: 1,
+                    index_only,
                 });
             }
         }
@@ -143,6 +157,7 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
         reads: 1,
         data_pages,
         legacy,
+        index_only,
         pages: BTreeMap::new(),
     };
     let node_count = search.file.metadata()?.len() / PAGE_SIZE as u64;
@@ -158,6 +173,7 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
     Ok(Lookup::Found {
         pages: search.pages,
         reads: search.reads,
+        index_only,
     })
 }
 
@@ -166,6 +182,7 @@ struct Search {
     reads: u64,
     data_pages: u64,
     legacy: bool,
+    index_only: bool,
     pages: PageHits,
 }
 
@@ -173,7 +190,12 @@ impl Search {
     // The candidate page set only grows, so exceeding this budget cannot be
     // undone by visiting later children.
     fn within_budget(&self) -> bool {
-        self.reads.saturating_add(self.pages.len() as u64) < self.data_pages
+        let data_reads = if self.index_only {
+            0
+        } else {
+            self.pages.len() as u64
+        };
+        self.reads.saturating_add(data_reads) < self.data_pages
     }
 
     fn visit(&mut self, id: u64, ranges: &[(i64, i64)]) -> Result<bool> {
@@ -230,7 +252,7 @@ impl Search {
                         if !(2..PAGE_SIZE).contains(&offset) {
                             return Err("invalid index record offset".into());
                         }
-                        offsets.insert(offset);
+                        offsets.insert(offset, key);
                     }
                     if !self.within_budget() {
                         return Ok(false);
@@ -266,14 +288,19 @@ mod tests {
             (9, record_pointer(601, 40)?),
         ]);
         build(&path, 1000, entries)?;
-        let Lookup::Found { pages, reads } = lookup(&path, 1000, &[(7, 7), (9, 9)])? else {
+        let Lookup::Found {
+            pages,
+            reads,
+            index_only: false,
+        } = lookup(&path, 1000, &[(7, 7), (9, 9)], false)?
+        else {
             panic!("expected indexed lookup");
         };
         assert_eq!(
             pages.keys().copied().collect::<Vec<_>>(),
             (0..600).chain([601]).collect::<Vec<_>>()
         );
-        assert_eq!(pages[&601], BTreeSet::from([2, 40]));
+        assert_eq!(pages[&601], BTreeMap::from([(2, 9), (40, 9)]));
         assert_eq!(reads, 5);
         Ok(())
     }
@@ -290,11 +317,11 @@ mod tests {
                 .collect::<Result<Vec<_>>>()?,
         )?;
         assert!(matches!(
-            lookup(&path, 4, &[(0, 2)])?,
+            lookup(&path, 4, &[(0, 2)], false)?,
             Lookup::ScanTable { reads: 2 }
         ));
         assert!(matches!(
-            lookup(&path, 4, &[(0, 3)])?,
+            lookup(&path, 4, &[(0, 3)], false)?,
             Lookup::ScanTable { reads: 1 }
         ));
         Ok(())
