@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub type Row = Vec<Value>;
+pub type IndexRanges = BTreeMap<usize, Vec<(i64, i64)>>;
 pub const PAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -204,7 +205,7 @@ impl Store {
         Ok(Some((file, length / PAGE_SIZE as u64)))
     }
 
-    pub fn scan(&self, table: &str, ranges: BTreeMap<usize, (i64, i64)>) -> Result<Scan> {
+    pub fn scan(&self, table: &str, ranges: IndexRanges) -> Result<Scan> {
         let mut rows = Vec::new();
         self.visit(table, ranges, &mut |row| {
             rows.push(row);
@@ -220,7 +221,7 @@ impl Store {
     pub fn visit(
         &self,
         table: &str,
-        ranges: BTreeMap<usize, (i64, i64)>,
+        ranges: IndexRanges,
         emit: &mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<ScanStats> {
         let mut scan = ScanStats::default();
@@ -232,11 +233,12 @@ impl Store {
         } else {
             ranges
         };
-        for (column, (low, high)) in ranges {
+        for (column, bounds) in ranges {
             if let Some((pages, index_pages)) =
-                crate::index::lookup(&self.index_path(table, column), count, low, high)?
+                crate::index::lookup(&self.index_path(table, column), count, &bounds)?
             {
                 scan.index_pages = index_pages;
+                scan.index_probes = bounds.len();
                 for id in pages {
                     if id >= count {
                         return Err("index references a missing data page".into());
@@ -271,6 +273,7 @@ pub struct ScanStats {
     pub rows: usize,
     pub data_pages: u64,
     pub index_pages: u64,
+    pub index_probes: usize,
 }
 
 fn read_page(file: &mut File, id: u64) -> Result<Vec<Row>> {

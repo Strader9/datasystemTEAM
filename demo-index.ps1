@@ -48,6 +48,15 @@ try {
     if ($indexTotal -ge [int]$fullScan.Matches[0].Groups[1].Value) {
         throw 'Expected the indexed plan to read fewer pages.'
     }
+    $scattered = 'SELECT COUNT(*) FROM orders WHERE id IN (9000, 3, 4, 5001, 9000, 20000);'
+    $hits = Invoke-Query $scattered
+    $reference = Invoke-Query $scattered -NoIndex
+    if (($hits -join '|') -ne ($reference -join '|') -or $hits[-1] -ne '6') {
+        throw 'Expected six matches from the scattered keys.'
+    }
+    if (!(Invoke-Query "EXPLAIN ANALYZE $scattered" | Select-String 'B\+ Tree Scan.*index_probes=5')) {
+        throw 'Expected five distinct index probes.'
+    }
     Invoke-Query 'INSERT INTO orders VALUES (5001, 400);'
     Invoke-Query 'UPDATE orders SET id = 5004 WHERE id = 5001 AND amount = 100;'
     Invoke-Query 'DELETE FROM orders WHERE id = 5001 AND amount = 200;'

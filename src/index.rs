@@ -1,5 +1,6 @@
 use crate::storage::{PAGE_SIZE, Result};
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -80,8 +81,7 @@ fn write_node(file: &mut File, leaf: bool, next: u64, entries: &[(i64, u64)]) ->
 pub fn lookup(
     path: &Path,
     data_pages: u64,
-    low: i64,
-    high: i64,
+    ranges: &[(i64, i64)],
 ) -> Result<Option<(BTreeSet<u64>, u64)>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -98,43 +98,57 @@ pub fn lookup(
     }
 
     let page_count = file.metadata()?.len() / PAGE_SIZE as u64;
-    let mut id = number(&page[16..24]);
+    let root = number(&page[16..24]);
     let mut reads = 1;
     let mut data = BTreeSet::new();
-    while id != 0 && low <= high {
-        if id >= page_count || reads >= page_count {
-            return Err("invalid index page pointer".into());
-        }
-        file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
-        file.read_exact(&mut page)?;
-        reads += 1;
-        let count = u16::from_le_bytes([page[1], page[2]]) as usize;
-        if count == 0 || count > CAPACITY || page[0] > 1 {
-            return Err("invalid index node".into());
-        }
-        let mut entries = page[HEADER..HEADER + count * 16]
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|slot| {
-                (
-                    i64::from_le_bytes(slot[..8].try_into().unwrap()),
-                    number(&slot[8..]),
-                )
-            });
-        if page[0] == 0 {
-            id = entries
-                .find(|(key, _)| *key >= low)
-                .map_or(0, |entry| entry.1);
-        } else {
-            id = number(&page[3..HEADER]);
-            for (key, pointer) in entries {
-                if key > high {
-                    id = 0;
-                    break;
+    let mut cache = HashMap::new();
+    for &(low, high) in ranges {
+        let mut id = root;
+        let mut steps = 0;
+        while id != 0 && low <= high {
+            steps += 1;
+            if id >= page_count || steps >= page_count {
+                return Err("invalid index page pointer".into());
+            }
+            if let Some(buffer) = cache.get(&id) {
+                page = *buffer;
+            } else {
+                file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+                file.read_exact(&mut page)?;
+                reads += 1;
+                if cache.len() == 128 {
+                    cache.clear();
                 }
-                if key >= low {
-                    data.insert(pointer);
+                cache.insert(id, page);
+            }
+            let count = u16::from_le_bytes([page[1], page[2]]) as usize;
+            if count == 0 || count > CAPACITY || page[0] > 1 {
+                return Err("invalid index node".into());
+            }
+            let mut entries = page[HEADER..HEADER + count * 16]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|slot| {
+                    (
+                        i64::from_le_bytes(slot[..8].try_into().unwrap()),
+                        number(&slot[8..]),
+                    )
+                });
+            if page[0] == 0 {
+                id = entries
+                    .find(|(key, _)| *key >= low)
+                    .map_or(0, |entry| entry.1);
+            } else {
+                id = number(&page[3..HEADER]);
+                for (key, pointer) in entries {
+                    if key > high {
+                        id = 0;
+                        break;
+                    }
+                    if key >= low {
+                        data.insert(pointer);
+                    }
                 }
             }
         }

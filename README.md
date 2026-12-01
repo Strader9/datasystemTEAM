@@ -89,3 +89,13 @@ LIMIT 10;
 `ORDER BY ... LIMIT N` 使用最多保留 N 条候选记录的堆。排序键可引用输出别名、从 1 开始的列序号或 SELECT 列表中的表达式。支持多个排序键、`ASC`、`DESC`、`NULLS FIRST` 和 `NULLS LAST`。未指定空值顺序时，升序将空值放在末尾，降序放在开头。无 LIMIT 的 ORDER BY 暂不支持。
 
 `EXPLAIN ANALYZE` 显示 `Top N` 的输入和输出行数。单独使用 `LIMIT` 时，结果只输出指定行数，底层执行仍会读完输入。
+
+## 按索引查找分散记录
+
+对已建索引的整数列，直接用 `IN` 给出待查的键。
+
+```sql
+SELECT * FROM orders WHERE id IN (9000, 3, 5001);
+```
+
+系统对重复键去重，通过 B+ 树定位候选数据页，并在本次查询内只读取每个候选数据页一次。再用完整的 WHERE 条件筛选记录。可同时用 AND 追加范围条件。执行计划中的 `index_probes` 显示索引探测次数。

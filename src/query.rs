@@ -1,12 +1,12 @@
 use crate::aggregate::{GroupState, Groups};
-use crate::storage::{Kind, Result, Row, Store, Value};
+use crate::storage::{IndexRanges, Kind, Result, Row, Store, Value};
 use crate::topn::{SortKey, TopN};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query,
     SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Field {
     relation: String,
@@ -39,6 +39,7 @@ impl Scalar {
 
 enum Predicate {
     Compare(Scalar, BinaryOperator, Scalar),
+    In(Scalar, BTreeSet<Value>, bool),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
 }
@@ -47,6 +48,26 @@ impl Predicate {
     fn bind(expr: &Expr, fields: &[Field]) -> Result<Self> {
         match expr {
             Expr::Nested(inner) => Self::bind(inner, fields),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let subject = bind(expr, fields)?;
+                let mut values = BTreeSet::new();
+                for item in list {
+                    let value = literal(item)?;
+                    let matching = matches!(
+                        (&value, subject.kind(fields)),
+                        (Value::Int(_), Kind::Int) | (Value::Text(_), Kind::Text)
+                    );
+                    if !matching {
+                        return Err("IN values must match the type of the expression".into());
+                    }
+                    values.insert(value);
+                }
+                Ok(Self::In(subject, values, *negated))
+            }
             Expr::BinaryOp { left, op, right } => match op {
                 BinaryOperator::And => Ok(Self::And(
                     Box::new(Self::bind(left, fields)?),
@@ -75,12 +96,25 @@ impl Predicate {
         }
     }
 
-    fn ranges(&self, ranges: &mut BTreeMap<usize, (i64, i64)>) {
+    fn ranges(&self, ranges: &mut IndexRanges) {
         use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq};
         let (column, op, value) = match self {
             Self::And(left, right) => {
                 left.ranges(ranges);
                 right.ranges(ranges);
+                return;
+            }
+            Self::In(Scalar::Column(column), values, false)
+                if values.iter().all(|value| matches!(value, Value::Int(_))) =>
+            {
+                let points = values
+                    .iter()
+                    .filter_map(|value| match value {
+                        Value::Int(n) => Some((*n, *n)),
+                        _ => None,
+                    })
+                    .collect();
+                intersect_ranges(ranges, *column, points);
                 return;
             }
             Self::Compare(Scalar::Column(column), op, Scalar::Literal(Value::Int(value))) => {
@@ -106,9 +140,15 @@ impl Predicate {
             LtEq => (i64::MIN, value),
             _ => return,
         };
-        let bounds = ranges.entry(column).or_insert((i64::MIN, i64::MAX));
-        bounds.0 = bounds.0.max(low);
-        bounds.1 = bounds.1.min(high);
+        intersect_ranges(
+            ranges,
+            column,
+            if low <= high {
+                vec![(low, high)]
+            } else {
+                Vec::new()
+            },
+        );
     }
 
     fn matches(&self, row: &Row) -> Result<bool> {
@@ -131,8 +171,37 @@ impl Predicate {
                     _ => unreachable!("comparison was validated during binding"),
                 })
             }
+            Self::In(subject, values, negated) => Ok(values.contains(subject.get(row)) != *negated),
             Self::And(a, b) => Ok(a.matches(row)? && b.matches(row)?),
             Self::Or(a, b) => Ok(a.matches(row)? || b.matches(row)?),
+        }
+    }
+}
+
+fn intersect_ranges(ranges: &mut IndexRanges, column: usize, incoming: Vec<(i64, i64)>) {
+    use std::collections::btree_map::Entry;
+    match ranges.entry(column) {
+        Entry::Vacant(entry) => {
+            entry.insert(incoming);
+        }
+        Entry::Occupied(mut entry) => {
+            let existing = entry.get_mut();
+            let mut common = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            while i < existing.len() && j < incoming.len() {
+                let (a, b) = existing[i];
+                let (c, d) = incoming[j];
+                let (low, high) = (a.max(c), b.min(d));
+                if low <= high {
+                    common.push((low, high));
+                }
+                if b < d {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            *existing = common;
         }
     }
 }
@@ -340,8 +409,8 @@ impl Stats {
         };
         Self {
             detail: format!(
-                "{name} [{table}] rows_out={} data_pages={} index_pages={}",
-                scan.rows, scan.data_pages, scan.index_pages
+                "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={}",
+                scan.rows, scan.data_pages, scan.index_pages, scan.index_probes
             ),
             children: Vec::new(),
         }
@@ -689,7 +758,7 @@ impl ResultStream<'_, '_, '_> {
 enum Plan {
     Scan {
         table: String,
-        ranges: BTreeMap<usize, (i64, i64)>,
+        ranges: IndexRanges,
     },
     Join {
         left: Box<Plan>,
