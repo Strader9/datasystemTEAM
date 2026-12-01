@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -176,11 +176,11 @@ impl Store {
         let mut entries = Vec::new();
         if let Some((file, count)) = &mut table_file {
             for id in 0..*count {
-                for row in read_page(file, id)? {
+                for (offset, row) in read_page(file, id, None)? {
                     let Some(Value::Int(key)) = row.get(index) else {
                         return Err("invalid indexed record".into());
                     };
-                    entries.push((*key, id));
+                    entries.push((*key, crate::index::record_pointer(id, offset)?));
                 }
             }
         }
@@ -246,8 +246,9 @@ impl Store {
                 Lookup::Found { pages, reads } => {
                     scan.index_pages = reads;
                     scan.index_probes = bounds.len();
-                    for id in pages {
-                        for row in read_page(&mut file, id)? {
+                    for (id, offsets) in pages {
+                        let selected = (!offsets.is_empty()).then_some(&offsets);
+                        for (_, row) in read_page(&mut file, id, selected)? {
                             scan.rows += 1;
                             emit(row)?;
                         }
@@ -258,7 +259,7 @@ impl Store {
             }
         }
         for id in 0..count {
-            for row in read_page(&mut file, id)? {
+            for (_, row) in read_page(&mut file, id, None)? {
                 scan.rows += 1;
                 emit(row)?;
             }
@@ -282,7 +283,11 @@ pub struct ScanStats {
     pub index_fallback: bool,
 }
 
-fn read_page(file: &mut File, id: u64) -> Result<Vec<Row>> {
+fn read_page(
+    file: &mut File,
+    id: u64,
+    selected: Option<&BTreeSet<usize>>,
+) -> Result<Vec<(usize, Row)>> {
     let mut page = [0; PAGE_SIZE];
     file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
     file.read_exact(&mut page)?;
@@ -291,20 +296,32 @@ fn read_page(file: &mut File, id: u64) -> Result<Vec<Row>> {
         return Err("invalid page header".into());
     }
     let mut rows = Vec::new();
-    let mut cursor = 2;
-    while cursor < end {
-        if cursor + 2 > end {
-            return Err("incomplete record header".into());
+    if let Some(offsets) = selected {
+        for &offset in offsets {
+            let range = record_range(&page[..end], offset)?;
+            rows.push((offset, serde_json::from_slice(&page[range])?));
         }
-        let len = u16::from_le_bytes([page[cursor], page[cursor + 1]]) as usize;
-        cursor += 2;
-        if cursor + len > end {
-            return Err("record extends beyond page".into());
+    } else {
+        let mut offset = 2;
+        while offset < end {
+            let range = record_range(&page[..end], offset)?;
+            let next = range.end;
+            rows.push((offset, serde_json::from_slice(&page[range])?));
+            offset = next;
         }
-        rows.push(serde_json::from_slice(&page[cursor..cursor + len])?);
-        cursor += len;
     }
     Ok(rows)
+}
+
+fn record_range(page: &[u8], offset: usize) -> Result<std::ops::Range<usize>> {
+    let start = offset + 2;
+    let header = page.get(offset..start).ok_or("incomplete record header")?;
+    let length = u16::from_le_bytes([header[0], header[1]]) as usize;
+    let end = start + length;
+    if end > page.len() {
+        return Err("record extends beyond page".into());
+    }
+    Ok(start..end)
 }
 
 fn encode_pages(rows: &[Row], schema: &[Column]) -> Result<Vec<u8>> {

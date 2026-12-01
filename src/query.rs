@@ -411,8 +411,8 @@ impl Stats {
         };
         Self {
             detail: format!(
-                "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={}",
-                scan.rows, scan.data_pages, scan.index_pages, scan.index_probes
+                "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={} decoded_rows={}",
+                scan.rows, scan.data_pages, scan.index_pages, scan.index_probes, scan.rows
             ),
             children: Vec::new(),
         }

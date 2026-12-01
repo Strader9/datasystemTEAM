@@ -1,12 +1,24 @@
 use crate::storage::{PAGE_SIZE, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const HEADER: usize = 11;
 const CAPACITY: usize = (PAGE_SIZE - HEADER) / 16;
-const MAGIC: &[u8; 8] = b"DBBPT001";
+const MAGIC: &[u8; 8] = b"DBBPT002";
+const LEGACY_MAGIC: &[u8; 8] = b"DBBPT001";
+
+pub type PageHits = BTreeMap<u64, BTreeSet<usize>>;
+
+pub fn record_pointer(page: u64, offset: usize) -> Result<u64> {
+    if !(2..PAGE_SIZE).contains(&offset) {
+        return Err("invalid record offset".into());
+    }
+    page.checked_mul(PAGE_SIZE as u64)
+        .and_then(|base| base.checked_add(offset as u64))
+        .ok_or_else(|| "record pointer overflow".into())
+}
 
 pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Result<()> {
     entries.sort_unstable();
@@ -84,7 +96,7 @@ fn write_node(file: &mut File, leaf: bool, next: u64, entries: &[(i64, u64)]) ->
 
 pub enum Lookup {
     Unavailable,
-    Found { pages: BTreeSet<u64>, reads: u64 },
+    Found { pages: PageHits, reads: u64 },
     ScanTable { reads: u64 },
 }
 
@@ -98,7 +110,8 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
     };
     let mut header = [0; PAGE_SIZE];
     file.read_exact(&mut header)?;
-    if &header[..8] != MAGIC {
+    let legacy = &header[..8] == LEGACY_MAGIC;
+    if !legacy && &header[..8] != MAGIC {
         return Err("invalid index header".into());
     }
     if number(&header[8..16]) != data_pages {
@@ -119,7 +132,7 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
             Some(&(low, _)) if low <= max => {}
             _ => {
                 return Ok(Lookup::Found {
-                    pages: BTreeSet::new(),
+                    pages: BTreeMap::new(),
                     reads: 1,
                 });
             }
@@ -129,7 +142,8 @@ pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Loo
         file,
         reads: 1,
         data_pages,
-        pages: BTreeSet::new(),
+        legacy,
+        pages: BTreeMap::new(),
     };
     let node_count = search.file.metadata()?.len() / PAGE_SIZE as u64;
     let root = number(&header[16..24]);
@@ -151,7 +165,8 @@ struct Search {
     file: File,
     reads: u64,
     data_pages: u64,
-    pages: BTreeSet<u64>,
+    legacy: bool,
+    pages: PageHits,
 }
 
 impl Search {
@@ -199,10 +214,24 @@ impl Search {
             } else {
                 pending = &pending[pending.partition_point(|&(_, high)| high < key)..];
                 if pending.first().is_some_and(|&(low, _)| low <= key) {
-                    if pointer >= self.data_pages {
+                    let (page, offset) = if self.legacy {
+                        (pointer, None)
+                    } else {
+                        (
+                            pointer / PAGE_SIZE as u64,
+                            Some((pointer % PAGE_SIZE as u64) as usize),
+                        )
+                    };
+                    if page >= self.data_pages {
                         return Err("index references a missing data page".into());
                     }
-                    self.pages.insert(pointer);
+                    let offsets = self.pages.entry(page).or_default();
+                    if let Some(offset) = offset {
+                        if !(2..PAGE_SIZE).contains(&offset) {
+                            return Err("invalid index record offset".into());
+                        }
+                        offsets.insert(offset);
+                    }
                     if !self.within_budget() {
                         return Ok(false);
                     }
@@ -228,13 +257,23 @@ mod tests {
     fn batch_keeps_duplicates_that_span_leaf_boundaries() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("test.idx");
-        let mut entries: Vec<_> = (0..600).map(|id| (7, id)).collect();
-        entries.extend([(8, 600), (9, 601)]);
+        let mut entries = (0..600)
+            .map(|id| Ok((7, record_pointer(id, 2)?)))
+            .collect::<Result<Vec<_>>>()?;
+        entries.extend([
+            (8, record_pointer(600, 2)?),
+            (9, record_pointer(601, 2)?),
+            (9, record_pointer(601, 40)?),
+        ]);
         build(&path, 1000, entries)?;
         let Lookup::Found { pages, reads } = lookup(&path, 1000, &[(7, 7), (9, 9)])? else {
             panic!("expected indexed lookup");
         };
-        assert_eq!(pages, (0..600).chain([601]).collect());
+        assert_eq!(
+            pages.keys().copied().collect::<Vec<_>>(),
+            (0..600).chain([601]).collect::<Vec<_>>()
+        );
+        assert_eq!(pages[&601], BTreeSet::from([2, 40]));
         assert_eq!(reads, 5);
         Ok(())
     }
@@ -243,7 +282,13 @@ mod tests {
     fn switches_to_table_scan_before_reading_candidate_data_pages() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("test.idx");
-        build(&path, 4, (0..4).map(|id| (id, id as u64)).collect())?;
+        build(
+            &path,
+            4,
+            (0..4)
+                .map(|id| Ok((id, record_pointer(id as u64, 2)?)))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         assert!(matches!(
             lookup(&path, 4, &[(0, 2)])?,
             Lookup::ScanTable { reads: 2 }

@@ -54,8 +54,8 @@ try {
     if (($hits -join '|') -ne ($reference -join '|') -or $hits[-1] -ne '6') {
         throw 'Expected six matches from the scattered keys.'
     }
-    if (!(Invoke-Query "EXPLAIN ANALYZE $scattered" | Select-String 'B\+ Tree Scan.*index_probes=5')) {
-        throw 'Expected five distinct index probes.'
+    if (!(Invoke-Query "EXPLAIN ANALYZE $scattered" | Select-String 'B\+ Tree Scan.*index_probes=5 decoded_rows=6')) {
+        throw 'Expected five distinct index probes and only six decoded rows.'
     }
     Invoke-Query 'INSERT INTO orders VALUES (5001, 400);'
     Invoke-Query 'UPDATE orders SET id = 5004 WHERE id = 5001 AND amount = 100;'
