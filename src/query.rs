@@ -1,5 +1,6 @@
 use crate::aggregate::{GroupState, Groups};
 use crate::storage::{Kind, Result, Row, Store, Value};
+use crate::topn::{SortKey, TopN};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query,
@@ -136,6 +137,7 @@ impl Predicate {
     }
 }
 
+#[derive(PartialEq)]
 enum Output {
     Scalar(Scalar),
     Count,
@@ -306,15 +308,20 @@ fn bind_assignments(assignments: &[Assignment], fields: &[Field]) -> Result<Vec<
 }
 
 pub fn plain_query(query: &Query) -> Result<()> {
+    if query.order_by.is_some() || query.limit.is_some() {
+        return Err("ORDER BY and LIMIT are unsupported in INSERT".into());
+    }
+    check_query(query)
+}
+
+fn check_query(query: &Query) -> Result<()> {
     if query.with.is_some()
-        || query.order_by.is_some()
-        || query.limit.is_some()
         || query.offset.is_some()
         || query.fetch.is_some()
         || !query.limit_by.is_empty()
         || !query.locks.is_empty()
     {
-        return Err("WITH, ORDER BY, row limits and locking clauses are unsupported".into());
+        return Err("WITH, OFFSET, FETCH, LIMIT BY and locking clauses are unsupported".into());
     }
     Ok(())
 }
@@ -368,7 +375,7 @@ pub fn execute(
     use_indexes: bool,
     mut sink: Option<&mut OutputSink<'_>>,
 ) -> Result<Stats> {
-    plain_query(query)?;
+    check_query(query)?;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err("expected SELECT".into());
     };
@@ -452,6 +459,32 @@ pub fn execute(
         headings.push(heading);
         output.push(bind_output(expr, &fields)?);
     }
+    let limit = query.limit.as_ref().map(nonnegative_integer).transpose()?;
+    let sort_keys = if let Some(order) = &query.order_by {
+        if limit.is_none() || order.interpolate.is_some() || order.exprs.is_empty() {
+            return Err("ORDER BY requires LIMIT and explicit sort keys".into());
+        }
+        order
+            .exprs
+            .iter()
+            .map(|key| {
+                if key.with_fill.is_some() {
+                    return Err("ORDER BY WITH FILL is unsupported".into());
+                }
+                let ascending = key.asc.unwrap_or(true);
+                Ok(SortKey {
+                    column: order_column(&key.expr, &headings, &output, &fields)?,
+                    ascending,
+                    nulls_first: key.nulls_first.unwrap_or(!ascending),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let top = limit
+        .filter(|_| !sort_keys.is_empty())
+        .map(|n| TopN::new(&sort_keys, n));
     let group_keys = match &select.group_by {
         GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => keys
             .iter()
@@ -487,6 +520,12 @@ pub fn execute(
     if let Some(sink) = &mut sink {
         sink(QueryOutput::Headings(&headings))?;
     }
+    let mut result = ResultStream {
+        sink,
+        limit,
+        top,
+        seen: 0,
+    };
     let mut scanned = 0;
     let mut kept = 0;
     let mut stats = plan.run(store, budget, &mut |row| {
@@ -503,7 +542,7 @@ pub fn execute(
                 .map(|expr| expr.get(&row).clone())
                 .collect();
             groups.entry(key)?.add(&row, &output)?;
-        } else if let Some(sink) = &mut sink {
+        } else if result.wants_row() {
             let projected: Row = output
                 .iter()
                 .map(|item| {
@@ -513,7 +552,7 @@ pub fn execute(
                     expr.get(&row).clone()
                 })
                 .collect();
-            sink(QueryOutput::Row(&projected))?;
+            result.push(projected)?;
         }
         Ok(())
     })?;
@@ -521,7 +560,7 @@ pub fn execute(
         stats = Stats::operator("Filter", scanned, kept, vec![stats]);
     }
     if !aggregate {
-        return Ok(Stats::operator("Projection", kept, kept, vec![stats]));
+        return result.finish(Stats::operator("Projection", kept, kept, vec![stats]), kept);
     }
     let (group_count, spill_bytes) = groups.finish(|key, group| {
         let row = output
@@ -546,10 +585,7 @@ pub fn execute(
                 Ok(value)
             })
             .collect::<Result<Row>>()?;
-        if let Some(sink) = &mut sink {
-            sink(QueryOutput::Row(&row))?;
-        }
-        Ok(())
+        result.push(row)
     })?;
     let name = if spill_bytes > 0 {
         "External Group Aggregate"
@@ -562,7 +598,92 @@ pub fn execute(
             .detail
             .push_str(&format!(" spill_bytes={spill_bytes}"));
     }
-    Ok(stats)
+    result.finish(stats, group_count)
+}
+
+fn nonnegative_integer(expr: &Expr) -> Result<usize> {
+    let Expr::Value(SqlValue::Number(text, false)) = expr else {
+        return Err("expected a nonnegative integer literal".into());
+    };
+    Ok(text.parse()?)
+}
+
+fn order_column(
+    expr: &Expr,
+    headings: &[String],
+    output: &[Output],
+    fields: &[Field],
+) -> Result<usize> {
+    if matches!(expr, Expr::Value(SqlValue::Number(_, _))) {
+        return nonnegative_integer(expr)?
+            .checked_sub(1)
+            .filter(|&index| index < output.len())
+            .ok_or_else(|| "ORDER BY position is outside the SELECT list".into());
+    }
+    if let Expr::Identifier(id) = expr {
+        let name = identifier(id);
+        let mut matches = headings
+            .iter()
+            .enumerate()
+            .filter(|(_, heading)| **heading == name);
+        if let Some((index, _)) = matches.next() {
+            if matches.next().is_some() {
+                return Err(format!("ambiguous ORDER BY name: {name}").into());
+            }
+            return Ok(index);
+        }
+    }
+    let key = bind_output(expr, fields)?;
+    output
+        .iter()
+        .position(|item| *item == key)
+        .ok_or_else(|| format!("ORDER BY expression must appear in the SELECT list: {expr}").into())
+}
+
+struct ResultStream<'a, 'sink, 'keys> {
+    sink: Option<&'a mut OutputSink<'sink>>,
+    limit: Option<usize>,
+    top: Option<TopN<'keys>>,
+    seen: usize,
+}
+
+impl ResultStream<'_, '_, '_> {
+    fn wants_row(&self) -> bool {
+        if self.top.is_some() {
+            self.limit != Some(0)
+        } else {
+            self.sink.is_some() && self.limit.is_none_or(|limit| self.seen < limit)
+        }
+    }
+
+    fn push(&mut self, row: Row) -> Result<()> {
+        if let Some(top) = &mut self.top {
+            top.push(row, self.seen);
+        } else if self.limit.is_none_or(|limit| self.seen < limit)
+            && let Some(sink) = &mut self.sink
+        {
+            sink(QueryOutput::Row(&row))?;
+        }
+        self.seen += 1;
+        Ok(())
+    }
+
+    fn finish(mut self, child: Stats, count: usize) -> Result<Stats> {
+        let Some(limit) = self.limit else {
+            return Ok(child);
+        };
+        let name = if let Some(top) = self.top {
+            for row in top.sorted() {
+                if let Some(sink) = &mut self.sink {
+                    sink(QueryOutput::Row(&row))?;
+                }
+            }
+            "Top N"
+        } else {
+            "Limit"
+        };
+        Ok(Stats::operator(name, count, count.min(limit), vec![child]))
+    }
 }
 
 enum Plan {

@@ -75,3 +75,17 @@ Remove-Item Env:DATASYSTEM_GROUP_MAX_ACTIVE
 ```
 
 `External Group Aggregate` 的 `spill_bytes` 表示累积写入临时文件的字节数，包括归并重写的数据。查询结束时自动清理临时文件。
+
+## 排行榜与行数限制
+
+```sql
+SELECT customer_id, SUM(amount) AS total
+FROM orders
+GROUP BY customer_id
+ORDER BY total DESC, customer_id ASC
+LIMIT 10;
+```
+
+`ORDER BY ... LIMIT N` 使用最多保留 N 条候选记录的堆。排序键可引用输出别名、从 1 开始的列序号或 SELECT 列表中的表达式。支持多个排序键、`ASC`、`DESC`、`NULLS FIRST` 和 `NULLS LAST`。未指定空值顺序时，升序将空值放在末尾，降序放在开头。无 LIMIT 的 ORDER BY 暂不支持。
+
+`EXPLAIN ANALYZE` 显示 `Top N` 的输入和输出行数。单独使用 `LIMIT` 时，结果只输出指定行数，底层执行仍会读完输入。
