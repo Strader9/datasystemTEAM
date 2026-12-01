@@ -1,3 +1,4 @@
+mod aggregate;
 mod index;
 mod join;
 mod query;

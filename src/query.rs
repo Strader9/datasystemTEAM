@@ -1,3 +1,4 @@
+use crate::aggregate::{GroupState, Groups};
 use crate::storage::{Kind, Result, Row, Store, Value};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
@@ -474,9 +475,14 @@ pub fn execute(
     if budget == 0 {
         return Err("join budget must be positive".into());
     }
-    let mut groups: BTreeMap<Row, GroupState> = BTreeMap::new();
+    let group_limit = std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE")
+        .map_or(Ok(100_000), |value| value.parse::<usize>())?;
+    if group_limit == 0 {
+        return Err("active group limit must be positive".into());
+    }
+    let mut groups = Groups::new(group_limit, output.len());
     if aggregate && group_keys.is_empty() {
-        groups.insert(Vec::new(), GroupState::new(output.len()));
+        groups.entry(Vec::new())?;
     }
     if let Some(sink) = &mut sink {
         sink(QueryOutput::Headings(&headings))?;
@@ -496,10 +502,7 @@ pub fn execute(
                 .iter()
                 .map(|expr| expr.get(&row).clone())
                 .collect();
-            groups
-                .entry(key)
-                .or_insert_with(|| GroupState::new(output.len()))
-                .add(&row, &output)?;
+            groups.entry(key)?.add(&row, &output)?;
         } else if let Some(sink) = &mut sink {
             let projected: Row = output
                 .iter()
@@ -520,8 +523,7 @@ pub fn execute(
     if !aggregate {
         return Ok(Stats::operator("Projection", kept, kept, vec![stats]));
     }
-    let group_count = groups.len();
-    for (key, group) in groups {
+    let (group_count, spill_bytes) = groups.finish(|key, group| {
         let row = output
             .iter()
             .enumerate()
@@ -547,13 +549,20 @@ pub fn execute(
         if let Some(sink) = &mut sink {
             sink(QueryOutput::Row(&row))?;
         }
+        Ok(())
+    })?;
+    let name = if spill_bytes > 0 {
+        "External Group Aggregate"
+    } else {
+        "Group Aggregate"
+    };
+    let mut stats = Stats::operator(name, kept, group_count, vec![stats]);
+    if spill_bytes > 0 {
+        stats
+            .detail
+            .push_str(&format!(" spill_bytes={spill_bytes}"));
     }
-    Ok(Stats::operator(
-        "Group Aggregate",
-        kept,
-        group_count,
-        vec![stats],
-    ))
+    Ok(stats)
 }
 
 enum Plan {
@@ -641,19 +650,7 @@ impl Plan {
     }
 }
 
-struct GroupState {
-    count: i64,
-    sums: Vec<i128>,
-}
-
 impl GroupState {
-    fn new(columns: usize) -> Self {
-        Self {
-            count: 0,
-            sums: vec![0; columns],
-        }
-    }
-
     fn add(&mut self, row: &Row, output: &[Output]) -> Result<()> {
         self.count = self.count.checked_add(1).ok_or("COUNT overflow")?;
         for (sum, item) in self.sums.iter_mut().zip(output) {

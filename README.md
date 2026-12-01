@@ -20,7 +20,7 @@ cargo run --locked -- data demo.sql
 - 支持 `CREATE TABLE`、位置参数形式的多行 `INSERT INTO ... VALUES`、`SELECT`、单表 `UPDATE` 和 `DELETE`。列类型支持整数和文本。
 - 存储由持久化表目录和每表的数据页文件组成。每页 4096 字节，页头记录已使用边界，页内记录带长度前缀，行负载以 JSON 编码。插入以批次追加新页。更新和删除会将修改后的表写入暂存文件，再替换原文件。
 - 查询支持顺序扫描、条件过滤、投影、哈希等值内连接、逐组累计的 `GROUP BY`、`COUNT(*)` 和整数 `SUM`。
-- 同一数据目录一次由一个进程打开。扫描、过滤、连接和投影结果逐行传递，命令行将查询结果缓冲后写至标准输出。分组聚合状态仍驻留内存。查询中途出错时可能已经输出部分结果，请检查进程退出码。当前支持语句级修改，尚无事务和完整的崩溃恢复。
+- 同一数据目录一次由一个进程打开。扫描、过滤、连接和投影结果逐行传递，命令行将查询结果缓冲后写至标准输出。高基数分组聚合可以将部分状态落盘。查询中途出错时可能已经输出部分结果，请检查进程退出码。当前支持语句级修改，尚无事务和完整的崩溃恢复。
 
 ## 索引与执行计划对照
 
@@ -61,3 +61,17 @@ Remove-Item Env:DATASYSTEM_JOIN_BUDGET_BYTES
 ```
 
 `Partitioned Hash Join` 的 `spill_bytes` 是两侧分区文件写入的总字节数。分区目录在查询结束时自动清理。
+
+## 高基数分组聚合
+
+`DATASYSTEM_GROUP_MAX_ACTIVE` 默认是 100,000，限制同时在内存中累计的分组数。超过限制时，当前分组写成有序临时文件。归并时按分组键合并计数和求和状态，再逐组输出。这个参数限制的是分组数量，实际内存还取决于分组键和聚合表达式的大小。
+
+用基础演示数据可以强制验证落盘路径。
+
+```powershell
+$env:DATASYSTEM_GROUP_MAX_ACTIVE = '1'
+'EXPLAIN ANALYZE SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id;' | cargo run --locked -- data
+Remove-Item Env:DATASYSTEM_GROUP_MAX_ACTIVE
+```
+
+`External Group Aggregate` 的 `spill_bytes` 表示累积写入临时文件的字节数，包括归并重写的数据。查询结束时自动清理临时文件。
