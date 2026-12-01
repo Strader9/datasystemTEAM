@@ -1,0 +1,150 @@
+mod index;
+mod query;
+mod storage;
+
+use sqlparser::ast::{DataType, Expr, SetExpr, Statement};
+use sqlparser::{dialect::GenericDialect, parser::Parser};
+use std::{
+    io::{self, Read},
+    path::PathBuf,
+};
+use storage::{Column, Kind, Result, Store};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
+    let directory = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "data".into());
+    let mut sql = String::new();
+    if let Some(file) = args.next() {
+        sql = std::fs::read_to_string(file)?;
+    } else {
+        io::stdin().read_to_string(&mut sql)?;
+    }
+    if args.next().is_some() {
+        return Err("usage: datasystem_team [--no-index] [data-directory] [sql-file]".into());
+    }
+
+    let statements = Parser::parse_sql(&GenericDialect {}, &sql)?;
+    let store = Store::open(&directory)?;
+    for statement in statements {
+        match statement {
+            Statement::CreateTable(table) => {
+                let name = query::table_name(&table.name)?;
+                let mut columns: Vec<Column> = Vec::new();
+                for column in table.columns {
+                    if !column.options.is_empty() {
+                        return Err("column constraints are unsupported".into());
+                    }
+                    let name = query::identifier(&column.name);
+                    if columns.iter().any(|column| column.name == name) {
+                        return Err(format!("duplicate column {name}").into());
+                    }
+                    let kind = match column.data_type {
+                        DataType::Int(None) | DataType::Integer(None) | DataType::BigInt(None) => {
+                            Kind::Int
+                        }
+                        DataType::Text => Kind::Text,
+                        other => return Err(format!("unsupported type {other}").into()),
+                    };
+                    columns.push(Column { name, kind });
+                }
+                if columns.is_empty()
+                    || table.query.is_some()
+                    || !table.constraints.is_empty()
+                    || table.or_replace
+                    || table.temporary
+                    || table.external
+                    || table.if_not_exists
+                {
+                    return Err("only plain CREATE TABLE with columns is supported".into());
+                }
+                store.create(&name, &columns)?;
+                println!("CREATE TABLE");
+            }
+            Statement::Insert(insert) => {
+                if !insert.columns.is_empty()
+                    || insert.on.is_some()
+                    || insert.returning.is_some()
+                    || insert.overwrite
+                    || insert.replace_into
+                    || insert.or.is_some()
+                {
+                    return Err("only positional INSERT INTO ... VALUES is supported".into());
+                }
+                let name = query::table_name(&insert.table_name)?;
+                let source = insert.source.ok_or("INSERT requires VALUES")?;
+                query::plain_query(&source)?;
+                let SetExpr::Values(values) = *source.body else {
+                    return Err("INSERT requires VALUES".into());
+                };
+                let rows = values
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(query::literal).collect())
+                    .collect::<Result<Vec<storage::Row>>>()?;
+                store.insert(&name, &rows)?;
+                println!("INSERT {}", rows.len());
+            }
+            Statement::CreateIndex(index) => {
+                let [key] = index.columns.as_slice() else {
+                    return Err("CREATE INDEX requires one column".into());
+                };
+                let Expr::Identifier(column) = &key.expr else {
+                    return Err("CREATE INDEX requires a column name".into());
+                };
+                if index.unique
+                    || index.concurrently
+                    || index.if_not_exists
+                    || index.using.is_some()
+                    || index.predicate.is_some()
+                    || index.nulls_distinct.is_some()
+                    || !index.include.is_empty()
+                    || !index.with.is_empty()
+                    || key.asc.is_some()
+                    || key.nulls_first.is_some()
+                {
+                    return Err("only plain single-column CREATE INDEX is supported".into());
+                }
+                if let Some(name) = &index.name {
+                    query::table_name(name)?;
+                }
+                let table = query::table_name(&index.table_name)?;
+                store.create_index(&table, &query::identifier(column))?;
+                println!("CREATE INDEX");
+            }
+            Statement::Explain {
+                analyze: true,
+                statement,
+                ..
+            } => {
+                let Statement::Query(select) = *statement else {
+                    return Err("EXPLAIN ANALYZE only supports SELECT".into());
+                };
+                query::execute(&store, &select, use_indexes)?.stats.print(0);
+            }
+            Statement::Query(select) => {
+                let result = query::execute(&store, &select, use_indexes)?;
+                println!("{}", result.headings.join("\t"));
+                for row in result.rows {
+                    let fields = row
+                        .iter()
+                        .map(|value| value.to_string().escape_debug().to_string())
+                        .collect::<Vec<_>>();
+                    println!("{}", fields.join("\t"));
+                }
+            }
+            other => return Err(format!("unsupported statement: {other}").into()),
+        }
+    }
+    Ok(())
+}
