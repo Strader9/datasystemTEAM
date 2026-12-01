@@ -402,7 +402,9 @@ pub struct Stats {
 
 impl Stats {
     fn scan(table: &str, scan: &crate::storage::ScanStats) -> Self {
-        let name = if scan.index_pages == 0 {
+        let name = if scan.index_fallback {
+            "Sequential Scan (index cost fallback)"
+        } else if scan.index_pages == 0 {
             "Sequential Scan"
         } else {
             "B+ Tree Scan"

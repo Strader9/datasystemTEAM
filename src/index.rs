@@ -1,6 +1,5 @@
 use crate::storage::{PAGE_SIZE, Result};
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -52,6 +51,11 @@ pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Resu
     header[8..16].copy_from_slice(&data_pages.to_le_bytes());
     let root = level.first().map_or(0, |entry| entry.1);
     header[16..24].copy_from_slice(&root.to_le_bytes());
+    if let (Some(&(min, _)), Some(&(max, _))) = (entries.first(), entries.last()) {
+        header[24] = 1;
+        header[25..33].copy_from_slice(&min.to_le_bytes());
+        header[33..41].copy_from_slice(&max.to_le_bytes());
+    }
     file.rewind()?;
     file.write_all(&header)?;
     file.sync_all()?;
@@ -78,84 +82,176 @@ fn write_node(file: &mut File, leaf: bool, next: u64, entries: &[(i64, u64)]) ->
     Ok(())
 }
 
-pub fn lookup(
-    path: &Path,
-    data_pages: u64,
-    ranges: &[(i64, i64)],
-) -> Result<Option<(BTreeSet<u64>, u64)>> {
+pub enum Lookup {
+    Unavailable,
+    Found { pages: BTreeSet<u64>, reads: u64 },
+    ScanTable { reads: u64 },
+}
+
+pub fn lookup(path: &Path, data_pages: u64, ranges: &[(i64, i64)]) -> Result<Lookup> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Lookup::Unavailable);
+        }
         Err(error) => return Err(error.into()),
     };
-    let mut page = [0; PAGE_SIZE];
-    file.read_exact(&mut page)?;
-    if &page[..8] != MAGIC {
+    let mut header = [0; PAGE_SIZE];
+    file.read_exact(&mut header)?;
+    if &header[..8] != MAGIC {
         return Err("invalid index header".into());
     }
-    if number(&page[8..16]) != data_pages {
-        return Ok(None);
+    if number(&header[8..16]) != data_pages {
+        return Ok(Lookup::Unavailable);
     }
 
-    let page_count = file.metadata()?.len() / PAGE_SIZE as u64;
-    let root = number(&page[16..24]);
-    let mut reads = 1;
-    let mut data = BTreeSet::new();
-    let mut cache = HashMap::new();
-    for &(low, high) in ranges {
-        let mut id = root;
-        let mut steps = 0;
-        while id != 0 && low <= high {
-            steps += 1;
-            if id >= page_count || steps >= page_count {
-                return Err("invalid index page pointer".into());
+    // Indexes built before key bounds were stored have a zero marker.
+    if header[24] == 1 {
+        let min = i64::from_le_bytes(header[25..33].try_into().unwrap());
+        let max = i64::from_le_bytes(header[33..41].try_into().unwrap());
+        let relevant = ranges
+            .get(ranges.partition_point(|&(_, high)| high < min)..)
+            .and_then(|candidates| candidates.first());
+        match relevant {
+            Some(&(low, high)) if low <= min && high >= max => {
+                return Ok(Lookup::ScanTable { reads: 1 });
             }
-            if let Some(buffer) = cache.get(&id) {
-                page = *buffer;
-            } else {
-                file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
-                file.read_exact(&mut page)?;
-                reads += 1;
-                if cache.len() == 128 {
-                    cache.clear();
-                }
-                cache.insert(id, page);
-            }
-            let count = u16::from_le_bytes([page[1], page[2]]) as usize;
-            if count == 0 || count > CAPACITY || page[0] > 1 {
-                return Err("invalid index node".into());
-            }
-            let mut entries = page[HEADER..HEADER + count * 16]
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .map(|slot| {
-                    (
-                        i64::from_le_bytes(slot[..8].try_into().unwrap()),
-                        number(&slot[8..]),
-                    )
+            Some(&(low, _)) if low <= max => {}
+            _ => {
+                return Ok(Lookup::Found {
+                    pages: BTreeSet::new(),
+                    reads: 1,
                 });
-            if page[0] == 0 {
-                id = entries
-                    .find(|(key, _)| *key >= low)
-                    .map_or(0, |entry| entry.1);
-            } else {
-                id = number(&page[3..HEADER]);
-                for (key, pointer) in entries {
-                    if key > high {
-                        id = 0;
-                        break;
-                    }
-                    if key >= low {
-                        data.insert(pointer);
-                    }
-                }
             }
         }
     }
-    Ok(Some((data, reads)))
+    let mut search = Search {
+        file,
+        reads: 1,
+        data_pages,
+        pages: BTreeSet::new(),
+    };
+    let node_count = search.file.metadata()?.len() / PAGE_SIZE as u64;
+    let root = number(&header[16..24]);
+    if root >= node_count {
+        return Err("invalid index root".into());
+    }
+    if root != 0 && !ranges.is_empty() && !search.visit(root, ranges)? {
+        return Ok(Lookup::ScanTable {
+            reads: search.reads,
+        });
+    }
+    Ok(Lookup::Found {
+        pages: search.pages,
+        reads: search.reads,
+    })
+}
+
+struct Search {
+    file: File,
+    reads: u64,
+    data_pages: u64,
+    pages: BTreeSet<u64>,
+}
+
+impl Search {
+    // The candidate page set only grows, so exceeding this budget cannot be
+    // undone by visiting later children.
+    fn within_budget(&self) -> bool {
+        self.reads.saturating_add(self.pages.len() as u64) < self.data_pages
+    }
+
+    fn visit(&mut self, id: u64, ranges: &[(i64, i64)]) -> Result<bool> {
+        if !self.within_budget() {
+            return Ok(false);
+        }
+        let mut page = [0; PAGE_SIZE];
+        self.file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+        self.file.read_exact(&mut page)?;
+        self.reads += 1;
+        let count = u16::from_le_bytes([page[1], page[2]]) as usize;
+        if count == 0 || count > CAPACITY || page[0] > 1 {
+            return Err("invalid index node".into());
+        }
+        let entries = page[HEADER..HEADER + count * 16]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|slot| {
+                (
+                    i64::from_le_bytes(slot[..8].try_into().unwrap()),
+                    number(&slot[8..]),
+                )
+            });
+        let mut pending = ranges;
+        for (key, pointer) in entries {
+            if page[0] == 0 {
+                if pointer == 0 || pointer >= id {
+                    return Err("invalid index child".into());
+                }
+                let end = pending.partition_point(|&(low, _)| low <= key);
+                if end != 0 && !self.visit(pointer, &pending[..end])? {
+                    return Ok(false);
+                }
+                // The previous child's largest key can also be the first key
+                // in its right sibling when duplicate keys span both pages.
+                pending = &pending[pending.partition_point(|&(_, high)| high < key)..];
+            } else {
+                pending = &pending[pending.partition_point(|&(_, high)| high < key)..];
+                if pending.first().is_some_and(|&(low, _)| low <= key) {
+                    if pointer >= self.data_pages {
+                        return Err("index references a missing data page".into());
+                    }
+                    self.pages.insert(pointer);
+                    if !self.within_budget() {
+                        return Ok(false);
+                    }
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+        }
+        Ok(self.within_budget())
+    }
 }
 
 fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_keeps_duplicates_that_span_leaf_boundaries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("test.idx");
+        let mut entries: Vec<_> = (0..600).map(|id| (7, id)).collect();
+        entries.extend([(8, 600), (9, 601)]);
+        build(&path, 1000, entries)?;
+        let Lookup::Found { pages, reads } = lookup(&path, 1000, &[(7, 7), (9, 9)])? else {
+            panic!("expected indexed lookup");
+        };
+        assert_eq!(pages, (0..600).chain([601]).collect());
+        assert_eq!(reads, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn switches_to_table_scan_before_reading_candidate_data_pages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("test.idx");
+        build(&path, 4, (0..4).map(|id| (id, id as u64)).collect())?;
+        assert!(matches!(
+            lookup(&path, 4, &[(0, 2)])?,
+            Lookup::ScanTable { reads: 2 }
+        ));
+        assert!(matches!(
+            lookup(&path, 4, &[(0, 3)])?,
+            Lookup::ScanTable { reads: 1 }
+        ));
+        Ok(())
+    }
 }

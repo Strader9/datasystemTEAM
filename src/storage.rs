@@ -234,22 +234,27 @@ impl Store {
             ranges
         };
         for (column, bounds) in ranges {
-            if let Some((pages, index_pages)) =
-                crate::index::lookup(&self.index_path(table, column), count, &bounds)?
-            {
-                scan.index_pages = index_pages;
-                scan.index_probes = bounds.len();
-                for id in pages {
-                    if id >= count {
-                        return Err("index references a missing data page".into());
-                    }
-                    for row in read_page(&mut file, id)? {
-                        scan.rows += 1;
-                        emit(row)?;
-                    }
-                    scan.data_pages += 1;
+            use crate::index::Lookup;
+            match crate::index::lookup(&self.index_path(table, column), count, &bounds)? {
+                Lookup::Unavailable => continue,
+                Lookup::ScanTable { reads } => {
+                    scan.index_pages = reads;
+                    scan.index_probes = bounds.len();
+                    scan.index_fallback = true;
+                    break;
                 }
-                return Ok(scan);
+                Lookup::Found { pages, reads } => {
+                    scan.index_pages = reads;
+                    scan.index_probes = bounds.len();
+                    for id in pages {
+                        for row in read_page(&mut file, id)? {
+                            scan.rows += 1;
+                            emit(row)?;
+                        }
+                        scan.data_pages += 1;
+                    }
+                    return Ok(scan);
+                }
             }
         }
         for id in 0..count {
@@ -274,6 +279,7 @@ pub struct ScanStats {
     pub data_pages: u64,
     pub index_pages: u64,
     pub index_probes: usize,
+    pub index_fallback: bool,
 }
 
 fn read_page(file: &mut File, id: u64) -> Result<Vec<Row>> {
