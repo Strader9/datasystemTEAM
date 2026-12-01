@@ -48,6 +48,20 @@ try {
     if ($indexTotal -ge [int]$fullScan.Matches[0].Groups[1].Value) {
         throw 'Expected the indexed plan to read fewer pages.'
     }
+    Invoke-Query 'INSERT INTO orders VALUES (5001, 400);'
+    Invoke-Query 'UPDATE orders SET id = 5004 WHERE id = 5001 AND amount = 100;'
+    Invoke-Query 'DELETE FROM orders WHERE id = 5001 AND amount = 200;'
+    $indexed = Invoke-Query $query
+    $sequential = Invoke-Query $query -NoIndex
+    if (($indexed -join '|') -ne ($sequential -join '|') -or $indexed[-1] -ne "4`t15403") {
+        throw 'Expected both plans to return 4 and 15403 after the modifications.'
+    }
+    $modifiedPlan = Invoke-Query "EXPLAIN ANALYZE $query"
+    if (!($modifiedPlan | Select-String 'B\+ Tree Scan')) {
+        throw 'Expected the index to remain usable after the modifications.'
+    }
+    $indexed
+    $modifiedPlan
     "Demo database directory: $database"
 } finally {
     Pop-Location

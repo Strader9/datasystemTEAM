@@ -1,8 +1,8 @@
 use crate::storage::{Kind, Result, Row, Store, Value};
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    JoinConstraint, JoinOperator, ObjectName, Query, SelectItem, SetExpr, TableFactor,
-    UnaryOperator, Value as SqlValue,
+    Assignment, AssignmentTarget, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query,
+    SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
 };
 use std::collections::BTreeMap;
 
@@ -230,6 +230,80 @@ fn bind_table(store: &Store, table: &TableFactor, fields: &mut Vec<Field>) -> Re
     Ok(table)
 }
 
+pub fn modify(
+    store: &Store,
+    source: &TableWithJoins,
+    selection: Option<&Expr>,
+    assignments: Option<&[Assignment]>,
+) -> Result<usize> {
+    if !source.joins.is_empty() {
+        return Err("modifications support a single table".into());
+    }
+    let mut fields = Vec::new();
+    let table = bind_table(store, &source.relation, &mut fields)?;
+    let filter = selection
+        .map(|expr| Predicate::bind(expr, &fields))
+        .transpose()?;
+    let updates = assignments
+        .map(|assignments| bind_assignments(assignments, &fields))
+        .transpose()?;
+
+    let rows = store.scan(&table, BTreeMap::new())?.rows;
+    let mut replacement = Vec::with_capacity(rows.len());
+    let mut affected = 0;
+    for mut row in rows {
+        let selected = filter
+            .as_ref()
+            .map_or(Ok(true), |filter| filter.matches(&row))?;
+        if !selected {
+            replacement.push(row);
+            continue;
+        }
+        affected += 1;
+        if let Some(updates) = &updates {
+            // Every assignment reads the original row, including column swaps.
+            let values: Vec<_> = updates
+                .iter()
+                .map(|(_, value)| value.get(&row).clone())
+                .collect();
+            for ((column, _), value) in updates.iter().zip(values) {
+                row[*column] = value;
+            }
+            replacement.push(row);
+        }
+    }
+    if affected > 0 {
+        store.replace_rows(&table, &replacement)?;
+    }
+    Ok(affected)
+}
+
+fn bind_assignments(assignments: &[Assignment], fields: &[Field]) -> Result<Vec<(usize, Scalar)>> {
+    let mut updates = Vec::new();
+    for assignment in assignments {
+        let AssignmentTarget::ColumnName(name) = &assignment.target else {
+            return Err("tuple assignments are unsupported".into());
+        };
+        let target = match name.0.as_slice() {
+            [column] => Expr::Identifier(column.clone()),
+            [_, _] => Expr::CompoundIdentifier(name.0.clone()),
+            _ => return Err("expected a column name in SET".into()),
+        };
+        let Scalar::Column(column) = bind(&target, fields)? else {
+            unreachable!("SET target is a column reference");
+        };
+        if updates.iter().any(|(previous, _)| *previous == column) {
+            return Err(format!("duplicate SET target: {target}").into());
+        }
+        let value = bind(&assignment.value, fields)?;
+        if value.kind(fields) != &fields[column].kind {
+            return Err(format!("SET value has the wrong type for {target}").into());
+        }
+        updates.push((column, value));
+    }
+    Ok(updates)
+}
+
 pub fn plain_query(query: &Query) -> Result<()> {
     if query.with.is_some()
         || query.order_by.is_some()
@@ -250,7 +324,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn scan(table: &str, scan: &crate::storage::Scan) -> Self {
+    fn scan(table: &str, scan: &crate::storage::ScanStats) -> Self {
         let name = if scan.index_pages == 0 {
             "Sequential Scan"
         } else {
@@ -259,9 +333,7 @@ impl Stats {
         Self {
             detail: format!(
                 "{name} [{table}] rows_out={} data_pages={} index_pages={}",
-                scan.rows.len(),
-                scan.data_pages,
-                scan.index_pages
+                scan.rows, scan.data_pages, scan.index_pages
             ),
             children: Vec::new(),
         }
@@ -313,16 +385,10 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
     };
     let mut fields = Vec::new();
     let table = bind_table(store, &source.relation, &mut fields)?;
-    let mut ranges = BTreeMap::new();
-    if use_indexes
-        && source.joins.is_empty()
-        && let Some(expr) = &select.selection
-    {
-        Predicate::bind(expr, &fields)?.ranges(&mut ranges);
-    }
-    let scanned = store.scan(&table, ranges)?;
-    let mut stats = Stats::scan(&table, &scanned);
-    let mut rows = scanned.rows;
+    let mut plan = Plan::Scan {
+        table,
+        ranges: BTreeMap::new(),
+    };
     for join in &source.joins {
         let JoinOperator::Inner(JoinConstraint::On(Expr::BinaryOp {
             left,
@@ -334,10 +400,6 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
         };
         let boundary = fields.len();
         let right_table = bind_table(store, &join.relation, &mut fields)?;
-        let scanned = store.scan(&right_table, BTreeMap::new())?;
-        let right_stats = Stats::scan(&right_table, &scanned);
-        let right_rows = scanned.rows;
-        let input = rows.len() + right_rows.len();
         let (Scalar::Column(left), Scalar::Column(right)) =
             (bind(left, &fields)?, bind(right, &fields)?)
         else {
@@ -350,35 +412,19 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
         if fields[left].kind != fields[right].kind {
             return Err("JOIN columns must have the same type".into());
         }
-        let mut joined = Vec::new();
-        for a in rows {
-            for b in &right_rows {
-                if a[left] == b[right - boundary] {
-                    let mut row = a.clone();
-                    row.extend_from_slice(b);
-                    joined.push(row);
-                }
-            }
-        }
-        stats = Stats::operator(
-            "Nested Loop Join",
-            input,
-            joined.len(),
-            vec![stats, right_stats],
-        );
-        rows = joined;
+        plan = Plan::Join {
+            left: Box::new(plan),
+            right: right_table,
+            keys: (left, right - boundary),
+        };
     }
-    if let Some(expr) = &select.selection {
-        let filter = Predicate::bind(expr, &fields)?;
-        let input = rows.len();
-        let mut filtered = Vec::new();
-        for row in rows {
-            if filter.matches(&row)? {
-                filtered.push(row);
-            }
-        }
-        stats = Stats::operator("Filter", input, filtered.len(), vec![stats]);
-        rows = filtered;
+    let filter = select
+        .selection
+        .as_ref()
+        .map(|expr| Predicate::bind(expr, &fields))
+        .transpose()?;
+    if use_indexes && let (Plan::Scan { ranges, .. }, Some(filter)) = (&mut plan, &filter) {
+        filter.ranges(ranges);
     }
 
     let mut headings = Vec::new();
@@ -406,80 +452,217 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
             .collect::<Result<Vec<_>>>()?,
         _ => return Err("unsupported GROUP BY clause".into()),
     };
-    if group_keys.is_empty() && output.iter().all(|item| matches!(item, Output::Scalar(_))) {
-        let projected: Vec<Row> = rows
-            .iter()
-            .map(|row| {
+    let aggregate =
+        !group_keys.is_empty() || output.iter().any(|item| !matches!(item, Output::Scalar(_)));
+    if aggregate {
+        for item in &output {
+            if let Output::Scalar(expr @ Scalar::Column(_)) = item
+                && !group_keys.contains(expr)
+            {
+                return Err("selected columns must appear in GROUP BY".into());
+            }
+        }
+    }
+    let budget = std::env::var("DATASYSTEM_JOIN_BUDGET_BYTES")
+        .map_or(Ok(64 * 1024 * 1024), |value| value.parse::<usize>())?;
+    if budget == 0 {
+        return Err("join budget must be positive".into());
+    }
+    let mut groups: BTreeMap<Row, GroupState> = BTreeMap::new();
+    if aggregate && group_keys.is_empty() {
+        groups.insert(Vec::new(), GroupState::new(output.len()));
+    }
+    let mut projected = Vec::new();
+    let mut scanned = 0;
+    let mut kept = 0;
+    let mut stats = plan.run(store, budget, &mut |row| {
+        scanned += 1;
+        if let Some(filter) = &filter
+            && !filter.matches(&row)?
+        {
+            return Ok(());
+        }
+        kept += 1;
+        if aggregate {
+            let key = group_keys
+                .iter()
+                .map(|expr| expr.get(&row).clone())
+                .collect();
+            groups
+                .entry(key)
+                .or_insert_with(|| GroupState::new(output.len()))
+                .add(&row, &output)?;
+        } else {
+            projected.push(
                 output
                     .iter()
                     .map(|item| {
                         let Output::Scalar(expr) = item else {
-                            unreachable!()
+                            unreachable!("projection has only scalars")
                         };
-                        expr.get(row).clone()
+                        expr.get(&row).clone()
                     })
-                    .collect()
-            })
-            .collect();
-        let stats = Stats::operator("Projection", rows.len(), projected.len(), vec![stats]);
+                    .collect(),
+            );
+        }
+        Ok(())
+    })?;
+    if filter.is_some() {
+        stats = Stats::operator("Filter", scanned, kept, vec![stats]);
+    }
+    if !aggregate {
+        let stats = Stats::operator("Projection", kept, projected.len(), vec![stats]);
         return Ok(QueryResult {
             headings,
             rows: projected,
             stats,
         });
     }
-    for item in &output {
-        if let Output::Scalar(expr @ Scalar::Column(_)) = item
-            && !group_keys.contains(expr)
-        {
-            return Err("selected columns must appear in GROUP BY".into());
-        }
-    }
-    let input = rows.len();
-    let mut groups: BTreeMap<Row, Vec<Row>> = BTreeMap::new();
-    if group_keys.is_empty() {
-        groups.insert(Vec::new(), Vec::new());
-    }
-    for row in rows {
-        let key = group_keys
-            .iter()
-            .map(|expr| expr.get(&row).clone())
-            .collect();
-        groups.entry(key).or_default().push(row);
-    }
-    let mut result = Vec::new();
-    for rows in groups.values() {
-        let mut row = Vec::new();
-        for item in &output {
-            let value = match item {
-                Output::Scalar(Scalar::Literal(value)) => value.clone(),
-                Output::Scalar(expr) => expr.get(&rows[0]).clone(),
-                Output::Count => Value::Int(i64::try_from(rows.len())?),
-                Output::Sum(expr) => {
-                    let mut sum = 0i64;
-                    for row in rows {
-                        let Value::Int(value) = expr.get(row) else {
-                            return Err("SUM requires integer values".into());
-                        };
-                        sum = sum.checked_add(*value).ok_or("SUM overflow")?;
-                    }
-                    if rows.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::Int(sum)
-                    }
-                }
-            };
-            row.push(value);
-        }
-        result.push(row);
-    }
-    let stats = Stats::operator("Group Aggregate", input, result.len(), vec![stats]);
+    let result = groups
+        .into_iter()
+        .map(|(key, group)| {
+            output
+                .iter()
+                .enumerate()
+                .map(|(slot, item)| {
+                    let value = match item {
+                        Output::Scalar(Scalar::Literal(value)) => value.clone(),
+                        Output::Scalar(expr) => {
+                            let index = group_keys
+                                .iter()
+                                .position(|key| key == expr)
+                                .expect("grouping columns were validated");
+                            key[index].clone()
+                        }
+                        Output::Count => Value::Int(group.count),
+                        Output::Sum(_) if group.count == 0 => Value::Null,
+                        Output::Sum(_) => {
+                            Value::Int(i64::try_from(group.sums[slot]).map_err(|_| "SUM overflow")?)
+                        }
+                    };
+                    Ok(value)
+                })
+                .collect::<Result<Row>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stats = Stats::operator("Group Aggregate", kept, result.len(), vec![stats]);
     Ok(QueryResult {
         headings,
         rows: result,
         stats,
     })
+}
+
+enum Plan {
+    Scan {
+        table: String,
+        ranges: BTreeMap<usize, (i64, i64)>,
+    },
+    Join {
+        left: Box<Plan>,
+        right: String,
+        keys: (usize, usize),
+    },
+}
+
+impl Plan {
+    fn run(self, store: &Store, budget: usize, emit: &mut crate::join::Emit<'_>) -> Result<Stats> {
+        let Self::Join { left, right, keys } = self else {
+            let Self::Scan { table, ranges } = self else {
+                unreachable!()
+            };
+            return Ok(Stats::scan(&table, &store.visit(&table, ranges, emit)?));
+        };
+
+        let mut left_stats = None;
+        let mut right_stats = None;
+        let mut input = 0;
+        let mut output = 0;
+        let mut read_right = |emit: &mut crate::join::Emit<'_>| {
+            let stats = store.visit(&right, BTreeMap::new(), emit)?;
+            input += stats.rows;
+            right_stats = Some(Stats::scan(&right, &stats));
+            Ok(())
+        };
+        let mut left = Some(left);
+        let mut left_count = 0;
+        let mut read_left = |emit: &mut crate::join::Emit<'_>| {
+            left_stats = Some(left.take().expect("left input runs once").run(
+                store,
+                budget,
+                &mut |row| {
+                    left_count += 1;
+                    emit(row)
+                },
+            )?);
+            Ok(())
+        };
+        let mut count_output = |row| {
+            output += 1;
+            emit(row)
+        };
+        let spill = store
+            .page_count(&right)?
+            .saturating_mul(crate::storage::PAGE_SIZE as u64)
+            > budget as u64;
+        let bytes = if spill {
+            crate::join::partitioned(
+                &mut read_right,
+                &mut read_left,
+                keys,
+                budget,
+                &mut count_output,
+            )?
+        } else {
+            crate::join::in_memory(&mut read_right, &mut read_left, keys, &mut count_output)?;
+            0
+        };
+        let children = vec![
+            left_stats.expect("left side executed"),
+            right_stats.expect("right side executed"),
+        ];
+        let mut stats = Stats::operator(
+            if spill {
+                "Partitioned Hash Join"
+            } else {
+                "Hash Join"
+            },
+            input + left_count,
+            output,
+            children,
+        );
+        if spill {
+            stats.detail.push_str(&format!(" spill_bytes={bytes}"));
+        }
+        Ok(stats)
+    }
+}
+
+struct GroupState {
+    count: i64,
+    sums: Vec<i128>,
+}
+
+impl GroupState {
+    fn new(columns: usize) -> Self {
+        Self {
+            count: 0,
+            sums: vec![0; columns],
+        }
+    }
+
+    fn add(&mut self, row: &Row, output: &[Output]) -> Result<()> {
+        self.count = self.count.checked_add(1).ok_or("COUNT overflow")?;
+        for (sum, item) in self.sums.iter_mut().zip(output) {
+            if let Output::Sum(expr) = item {
+                let Value::Int(value) = expr.get(row) else {
+                    return Err("SUM requires integer values".into());
+                };
+                *sum = sum.checked_add(i128::from(*value)).ok_or("SUM overflow")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn bind_output(expr: &Expr, fields: &[Field]) -> Result<Output> {

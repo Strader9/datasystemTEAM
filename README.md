@@ -17,10 +17,10 @@ cargo run --locked -- data demo.sql
 
 ## 当前范围
 
-- 支持 `CREATE TABLE`、位置参数形式的多行 `INSERT INTO ... VALUES`、`SELECT`。列类型支持整数和文本。
-- 存储由持久化表目录和每表的数据页文件组成。每页 4096 字节，页头记录已使用边界，页内记录带长度前缀，行负载以 JSON 编码。写入以批次追加新页。
-- 查询支持顺序扫描、条件过滤、投影、内连接等值匹配、`GROUP BY`、`COUNT(*)` 和整数 `SUM`。
-- 当前面向单进程运行，查询中间结果驻留内存。事务和崩溃恢复待实现。
+- 支持 `CREATE TABLE`、位置参数形式的多行 `INSERT INTO ... VALUES`、`SELECT`、单表 `UPDATE` 和 `DELETE`。列类型支持整数和文本。
+- 存储由持久化表目录和每表的数据页文件组成。每页 4096 字节，页头记录已使用边界，页内记录带长度前缀，行负载以 JSON 编码。插入以批次追加新页。更新和删除会将修改后的表写入暂存文件，再替换原文件。
+- 查询支持顺序扫描、条件过滤、投影、哈希等值内连接、逐组累计的 `GROUP BY`、`COUNT(*)` 和整数 `SUM`。
+- 同一数据目录一次由一个进程打开。扫描、过滤和连接结果逐行传递。投影输出和分组聚合状态仍驻留内存。当前支持语句级修改，尚无事务和完整的崩溃恢复。
 
 ## 索引与执行计划对照
 
@@ -28,7 +28,7 @@ cargo run --locked -- data demo.sql
 .\demo-index.ps1
 ```
 
-脚本创建一个独立的临时演示数据库。它加载 10,002 行数据并创建索引，然后在独立的进程里执行同一条范围查询，校验两种计划返回的结果和总页读取数。
+脚本创建一个独立的临时演示数据库。它加载 10,002 行数据并创建索引，然后在独立的进程里执行同一条范围查询，校验两种计划返回的结果和总页读取数。接着插入、更新和删除记录，验证索引仍然可用且与全表扫描一致。
 
 手动执行时，在写入数据后用 `CREATE INDEX orders_id ON orders (id)` 构建单列整数 B+ 树。文件按列保存，重复执行语句会重建该列的索引。受支持的查询会根据整数等值或范围条件自动选择索引。对同一条 SQL 使用 `--no-index` 可强制进行顺序扫描。
 
@@ -37,4 +37,27 @@ cargo run --locked -- data demo.sql
 'EXPLAIN ANALYZE SELECT COUNT(*) FROM orders WHERE id >= 5000 AND id < 5003;' | cargo run --locked -- --no-index data
 ```
 
-`EXPLAIN ANALYZE` 执行查询并输出算子树及实际行数。数据页与选中索引的页读取次数分别统计。叶节点记录键与候选数据页，读页后由 Filter 重新检查原始条件。含 JOIN 的查询暂用顺序扫描。新增数据会使旧索引失效，查询自动回退到顺序扫描，直到重新运行 `CREATE INDEX`。
+`EXPLAIN ANALYZE` 执行查询并输出算子树及实际行数。数据页与选中索引的页读取次数分别统计。叶节点记录键与候选数据页，读页后由 Filter 重新检查原始条件。含 JOIN 的查询从磁盘顺序读取输入，并按构建侧大小选择内存或磁盘分区哈希连接。分组聚合保存每组的计数与求和状态。插入、更新和删除会自动批量重建该表已有的索引。索引重建失败时，程序提示警告，查询会避开失效索引。重试写入或重新执行 `CREATE INDEX` 可刷新索引。
+
+## 更新与删除
+
+```sql
+UPDATE orders SET amount = 90 WHERE customer_id = 1;
+DELETE FROM orders WHERE amount < 10;
+```
+
+`SET` 支持整数、文本常量或同表列引用，同一行的多个赋值都基于更新前的值。两条语句都返回受影响的行数。省略 `WHERE` 时作用于整张表。
+
+## 大数据量连接
+
+当右表数据页总字节数超过 `DATASYSTEM_JOIN_BUDGET_BYTES` 时，哈希连接将两侧输入分写到临时目录，按分区构建哈希表并探测。较大的构建分区按序列化字节数分块处理，因此重复键聚集到同一分区时仍能继续。该参数默认 64 MiB，用于决定落盘并控制分块大小。实际内存也受解码记录、哈希表、聚合状态和结果集大小影响。
+
+将预算临时设为 1 字节，可强制演示 SQL 的连接进入磁盘分区路径。
+
+```powershell
+$env:DATASYSTEM_JOIN_BUDGET_BYTES = '1'
+'EXPLAIN ANALYZE SELECT COUNT(*) FROM customers c JOIN orders o ON c.id = o.customer_id;' | cargo run --locked -- data
+Remove-Item Env:DATASYSTEM_JOIN_BUDGET_BYTES
+```
+
+`Partitioned Hash Join` 的 `spill_bytes` 是两侧分区文件写入的总字节数。分区目录在查询结束时自动清理。

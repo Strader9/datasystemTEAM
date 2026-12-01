@@ -1,8 +1,9 @@
 mod index;
+mod join;
 mod query;
 mod storage;
 
-use sqlparser::ast::{DataType, Expr, SetExpr, Statement};
+use sqlparser::ast::{DataType, Expr, FromTable, SetExpr, Statement};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::{
     io::{self, Read},
@@ -94,6 +95,39 @@ fn run() -> Result<()> {
                     .collect::<Result<Vec<storage::Row>>>()?;
                 store.insert(&name, &rows)?;
                 println!("INSERT {}", rows.len());
+            }
+            Statement::Update {
+                table,
+                assignments,
+                from,
+                selection,
+                returning,
+                or,
+            } => {
+                if from.is_some() || returning.is_some() || or.is_some() {
+                    return Err("only single-table UPDATE is supported".into());
+                }
+                let affected =
+                    query::modify(&store, &table, selection.as_ref(), Some(&assignments))?;
+                println!("UPDATE {affected}");
+            }
+            Statement::Delete(delete) => {
+                let FromTable::WithFromKeyword(tables) = delete.from else {
+                    return Err("DELETE requires FROM".into());
+                };
+                let [table] = tables.as_slice() else {
+                    return Err("DELETE requires exactly one table".into());
+                };
+                if !delete.tables.is_empty()
+                    || delete.using.is_some()
+                    || delete.returning.is_some()
+                    || !delete.order_by.is_empty()
+                    || delete.limit.is_some()
+                {
+                    return Err("only single-table DELETE is supported".into());
+                }
+                let affected = query::modify(&store, table, delete.selection.as_ref(), None)?;
+                println!("DELETE {affected}");
             }
             Statement::CreateIndex(index) => {
                 let [key] = index.columns.as_slice() else {

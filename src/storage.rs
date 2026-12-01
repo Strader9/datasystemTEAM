@@ -37,12 +37,26 @@ pub struct Column {
     pub kind: Kind,
 }
 
-pub struct Store(PathBuf);
+pub struct Store {
+    root: PathBuf,
+    _lock: File,
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
-        Ok(Self(path.to_owned()))
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join("database.lock"))?;
+        lock.try_lock()
+            .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
+        Ok(Self {
+            root: path.to_owned(),
+            _lock: lock,
+        })
     }
 
     fn path(&self, table: &str, extension: &str) -> PathBuf {
@@ -51,7 +65,7 @@ impl Store {
             .bytes()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        self.0.join(format!("{name}.{extension}"))
+        self.root.join(format!("{name}.{extension}"))
     }
 
     pub fn create(&self, table: &str, columns: &[Column]) -> Result<()> {
@@ -73,42 +87,72 @@ impl Store {
 
     pub fn insert(&self, table: &str, rows: &[Row]) -> Result<()> {
         let schema = self.schema(table)?;
-        let mut pages = Vec::new();
-        let mut page = [0u8; PAGE_SIZE];
-        let mut end = 2;
-        for row in rows {
-            if row.len() != schema.len()
-                || !row.iter().zip(&schema).all(|(value, column)| {
-                    matches!(
-                        (value, &column.kind),
-                        (Value::Int(_), Kind::Int) | (Value::Text(_), Kind::Text)
-                    )
-                })
-            {
-                return Err("row does not match the table schema".into());
-            }
-            let bytes = serde_json::to_vec(row)?;
-            if bytes.len() + 4 > PAGE_SIZE {
-                return Err("row exceeds page capacity".into());
-            }
-            if end + 2 + bytes.len() > PAGE_SIZE {
-                finish_page(&mut pages, &mut page, end);
-                end = 2;
-            }
-            page[end..end + 2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
-            page[end + 2..end + 2 + bytes.len()].copy_from_slice(&bytes);
-            end += 2 + bytes.len();
-        }
-        if end > 2 {
-            finish_page(&mut pages, &mut page, end);
-        }
+        let pages = encode_pages(rows, &schema)?;
+        let indexes = self.indexed_columns(table, &schema)?;
         let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(self.path(table, "rows"))?;
+        let original_length = file.seek(SeekFrom::End(0))?;
+        if original_length % PAGE_SIZE as u64 != 0 {
+            return Err("incomplete data page".into());
+        }
+        if let Err(error) = file.write_all(&pages).and_then(|()| file.sync_all()) {
+            file.set_len(original_length)?;
+            file.sync_all()?;
+            return Err(error.into());
+        }
+        drop(file);
+        self.refresh_indexes(table, &indexes);
+        Ok(())
+    }
+
+    pub fn replace_rows(&self, table: &str, rows: &[Row]) -> Result<()> {
+        let schema = self.schema(table)?;
+        let pages = encode_pages(rows, &schema)?;
+        let indexes = self.indexed_columns(table, &schema)?;
+        let staged = self.path(table, "rows-building");
+        let mut file = File::create(&staged)?;
         file.write_all(&pages)?;
         file.sync_all()?;
+        drop(file);
+
+        // A rewrite can leave the page count unchanged while moving records.
+        // Persist the marker before replacing data so old indexes stay disabled.
+        if !indexes.is_empty() {
+            File::create(self.path(table, "indexes-dirty"))?.sync_all()?;
+        }
+        fs::rename(staged, self.path(table, "rows"))?;
+        self.refresh_indexes(table, &indexes);
         Ok(())
+    }
+
+    fn indexed_columns(&self, table: &str, schema: &[Column]) -> Result<Vec<usize>> {
+        let mut indexes = Vec::new();
+        for column in 0..schema.len() {
+            if self.index_path(table, column).try_exists()? {
+                indexes.push(column);
+            }
+        }
+        Ok(indexes)
+    }
+
+    fn refresh_indexes(&self, table: &str, indexes: &[usize]) {
+        if let Err(error) = self.rebuild_indexes(table, indexes) {
+            eprintln!("warning: data written to {table}; index refresh failed: {error}");
+        }
+    }
+
+    fn rebuild_indexes(&self, table: &str, indexes: &[usize]) -> Result<()> {
+        for &column in indexes {
+            self.build_index(table, column)?;
+        }
+        match fs::remove_file(self.path(table, "indexes-dirty")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn create_index(&self, table: &str, column: &str) -> Result<()> {
@@ -120,6 +164,13 @@ impl Store {
         if !matches!(schema[index].kind, Kind::Int) {
             return Err("B+ tree indexes require an integer column".into());
         }
+        if self.path(table, "indexes-dirty").try_exists()? {
+            self.rebuild_indexes(table, &self.indexed_columns(table, &schema)?)?;
+        }
+        self.build_index(table, index)
+    }
+
+    fn build_index(&self, table: &str, index: usize) -> Result<()> {
         let mut table_file = self.table_file(table)?;
         let mut entries = Vec::new();
         if let Some((file, count)) = &mut table_file {
@@ -154,9 +205,32 @@ impl Store {
     }
 
     pub fn scan(&self, table: &str, ranges: BTreeMap<usize, (i64, i64)>) -> Result<Scan> {
-        let mut scan = Scan::default();
+        let mut rows = Vec::new();
+        self.visit(table, ranges, &mut |row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        Ok(Scan { rows })
+    }
+
+    pub fn page_count(&self, table: &str) -> Result<u64> {
+        Ok(self.table_file(table)?.map_or(0, |(_, pages)| pages))
+    }
+
+    pub fn visit(
+        &self,
+        table: &str,
+        ranges: BTreeMap<usize, (i64, i64)>,
+        emit: &mut dyn FnMut(Row) -> Result<()>,
+    ) -> Result<ScanStats> {
+        let mut scan = ScanStats::default();
         let Some((mut file, count)) = self.table_file(table)? else {
             return Ok(scan);
+        };
+        let ranges = if self.path(table, "indexes-dirty").try_exists()? {
+            BTreeMap::new()
+        } else {
+            ranges
         };
         for (column, (low, high)) in ranges {
             if let Some((pages, index_pages)) =
@@ -167,14 +241,20 @@ impl Store {
                     if id >= count {
                         return Err("index references a missing data page".into());
                     }
-                    scan.rows.extend(read_page(&mut file, id)?);
+                    for row in read_page(&mut file, id)? {
+                        scan.rows += 1;
+                        emit(row)?;
+                    }
                     scan.data_pages += 1;
                 }
                 return Ok(scan);
             }
         }
         for id in 0..count {
-            scan.rows.extend(read_page(&mut file, id)?);
+            for row in read_page(&mut file, id)? {
+                scan.rows += 1;
+                emit(row)?;
+            }
             scan.data_pages += 1;
         }
         Ok(scan)
@@ -184,6 +264,11 @@ impl Store {
 #[derive(Default)]
 pub struct Scan {
     pub rows: Vec<Row>,
+}
+
+#[derive(Default)]
+pub struct ScanStats {
+    pub rows: usize,
     pub data_pages: u64,
     pub index_pages: u64,
 }
@@ -211,6 +296,39 @@ fn read_page(file: &mut File, id: u64) -> Result<Vec<Row>> {
         cursor += len;
     }
     Ok(rows)
+}
+
+fn encode_pages(rows: &[Row], schema: &[Column]) -> Result<Vec<u8>> {
+    let mut pages = Vec::new();
+    let mut page = [0u8; PAGE_SIZE];
+    let mut end = 2;
+    for row in rows {
+        if row.len() != schema.len()
+            || !row.iter().zip(schema).all(|(value, column)| {
+                matches!(
+                    (value, &column.kind),
+                    (Value::Int(_), Kind::Int) | (Value::Text(_), Kind::Text)
+                )
+            })
+        {
+            return Err("row does not match the table schema".into());
+        }
+        let bytes = serde_json::to_vec(row)?;
+        if bytes.len() + 4 > PAGE_SIZE {
+            return Err("row exceeds page capacity".into());
+        }
+        if end + 2 + bytes.len() > PAGE_SIZE {
+            finish_page(&mut pages, &mut page, end);
+            end = 2;
+        }
+        page[end..end + 2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+        page[end + 2..end + 2 + bytes.len()].copy_from_slice(&bytes);
+        end += 2 + bytes.len();
+    }
+    if end > 2 {
+        finish_page(&mut pages, &mut page, end);
+    }
+    Ok(pages)
 }
 
 fn finish_page(pages: &mut Vec<u8>, page: &mut [u8; PAGE_SIZE], end: usize) {
