@@ -354,13 +354,19 @@ impl Stats {
     }
 }
 
-pub struct QueryResult {
-    pub headings: Vec<String>,
-    pub rows: Vec<Row>,
-    pub stats: Stats,
+pub enum QueryOutput<'a> {
+    Headings(&'a [String]),
+    Row(&'a [Value]),
 }
 
-pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryResult> {
+type OutputSink<'a> = dyn FnMut(QueryOutput<'_>) -> Result<()> + 'a;
+
+pub fn execute(
+    store: &Store,
+    query: &Query,
+    use_indexes: bool,
+    mut sink: Option<&mut OutputSink<'_>>,
+) -> Result<Stats> {
     plain_query(query)?;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err("expected SELECT".into());
@@ -472,7 +478,9 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
     if aggregate && group_keys.is_empty() {
         groups.insert(Vec::new(), GroupState::new(output.len()));
     }
-    let mut projected = Vec::new();
+    if let Some(sink) = &mut sink {
+        sink(QueryOutput::Headings(&headings))?;
+    }
     let mut scanned = 0;
     let mut kept = 0;
     let mut stats = plan.run(store, budget, &mut |row| {
@@ -492,18 +500,17 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
                 .entry(key)
                 .or_insert_with(|| GroupState::new(output.len()))
                 .add(&row, &output)?;
-        } else {
-            projected.push(
-                output
-                    .iter()
-                    .map(|item| {
-                        let Output::Scalar(expr) = item else {
-                            unreachable!("projection has only scalars")
-                        };
-                        expr.get(&row).clone()
-                    })
-                    .collect(),
-            );
+        } else if let Some(sink) = &mut sink {
+            let projected: Row = output
+                .iter()
+                .map(|item| {
+                    let Output::Scalar(expr) = item else {
+                        unreachable!("projection has only scalars")
+                    };
+                    expr.get(&row).clone()
+                })
+                .collect();
+            sink(QueryOutput::Row(&projected))?;
         }
         Ok(())
     })?;
@@ -511,46 +518,42 @@ pub fn execute(store: &Store, query: &Query, use_indexes: bool) -> Result<QueryR
         stats = Stats::operator("Filter", scanned, kept, vec![stats]);
     }
     if !aggregate {
-        let stats = Stats::operator("Projection", kept, projected.len(), vec![stats]);
-        return Ok(QueryResult {
-            headings,
-            rows: projected,
-            stats,
-        });
+        return Ok(Stats::operator("Projection", kept, kept, vec![stats]));
     }
-    let result = groups
-        .into_iter()
-        .map(|(key, group)| {
-            output
-                .iter()
-                .enumerate()
-                .map(|(slot, item)| {
-                    let value = match item {
-                        Output::Scalar(Scalar::Literal(value)) => value.clone(),
-                        Output::Scalar(expr) => {
-                            let index = group_keys
-                                .iter()
-                                .position(|key| key == expr)
-                                .expect("grouping columns were validated");
-                            key[index].clone()
-                        }
-                        Output::Count => Value::Int(group.count),
-                        Output::Sum(_) if group.count == 0 => Value::Null,
-                        Output::Sum(_) => {
-                            Value::Int(i64::try_from(group.sums[slot]).map_err(|_| "SUM overflow")?)
-                        }
-                    };
-                    Ok(value)
-                })
-                .collect::<Result<Row>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let stats = Stats::operator("Group Aggregate", kept, result.len(), vec![stats]);
-    Ok(QueryResult {
-        headings,
-        rows: result,
-        stats,
-    })
+    let group_count = groups.len();
+    for (key, group) in groups {
+        let row = output
+            .iter()
+            .enumerate()
+            .map(|(slot, item)| {
+                let value = match item {
+                    Output::Scalar(Scalar::Literal(value)) => value.clone(),
+                    Output::Scalar(expr) => {
+                        let index = group_keys
+                            .iter()
+                            .position(|key| key == expr)
+                            .expect("grouping columns were validated");
+                        key[index].clone()
+                    }
+                    Output::Count => Value::Int(group.count),
+                    Output::Sum(_) if group.count == 0 => Value::Null,
+                    Output::Sum(_) => {
+                        Value::Int(i64::try_from(group.sums[slot]).map_err(|_| "SUM overflow")?)
+                    }
+                };
+                Ok(value)
+            })
+            .collect::<Result<Row>>()?;
+        if let Some(sink) = &mut sink {
+            sink(QueryOutput::Row(&row))?;
+        }
+    }
+    Ok(Stats::operator(
+        "Group Aggregate",
+        kept,
+        group_count,
+        vec![stats],
+    ))
 }
 
 enum Plan {

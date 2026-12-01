@@ -6,7 +6,7 @@ mod storage;
 use sqlparser::ast::{DataType, Expr, FromTable, SetExpr, Statement};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::{
-    io::{self, Read},
+    io::{self, BufWriter, Read, Write},
     path::PathBuf,
 };
 use storage::{Column, Kind, Result, Store};
@@ -164,18 +164,33 @@ fn run() -> Result<()> {
                 let Statement::Query(select) = *statement else {
                     return Err("EXPLAIN ANALYZE only supports SELECT".into());
                 };
-                query::execute(&store, &select, use_indexes)?.stats.print(0);
+                query::execute(&store, &select, use_indexes, None)?.print(0);
             }
             Statement::Query(select) => {
-                let result = query::execute(&store, &select, use_indexes)?;
-                println!("{}", result.headings.join("\t"));
-                for row in result.rows {
-                    let fields = row
-                        .iter()
-                        .map(|value| value.to_string().escape_debug().to_string())
-                        .collect::<Vec<_>>();
-                    println!("{}", fields.join("\t"));
-                }
+                let mut stdout = BufWriter::new(io::stdout().lock());
+                query::execute(
+                    &store,
+                    &select,
+                    use_indexes,
+                    Some(&mut |output| {
+                        match output {
+                            query::QueryOutput::Headings(headings) => {
+                                writeln!(stdout, "{}", headings.join("\t"))?;
+                            }
+                            query::QueryOutput::Row(row) => {
+                                for (index, value) in row.iter().enumerate() {
+                                    if index > 0 {
+                                        stdout.write_all(b"\t")?;
+                                    }
+                                    write!(stdout, "{}", value.to_string().escape_debug())?;
+                                }
+                                stdout.write_all(b"\n")?;
+                            }
+                        }
+                        Ok(())
+                    }),
+                )?;
+                stdout.flush()?;
             }
             other => return Err(format!("unsupported statement: {other}").into()),
         }
