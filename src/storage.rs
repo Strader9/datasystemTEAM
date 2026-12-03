@@ -42,6 +42,104 @@ pub struct Store {
     root: PathBuf,
     _snapshot: Option<tempfile::TempDir>,
     _lock: File,
+    copy_on_write: bool,
+}
+
+pub struct Transaction {
+    pub store: Store,
+    base: PathBuf,
+    staged: tempfile::TempDir,
+}
+
+impl Transaction {
+    pub fn begin(base: &Path) -> Result<Self> {
+        fs::create_dir_all(base)?;
+        let base = fs::canonicalize(base)?;
+        let writer = Store::open(&base, false)?;
+        let publication = open_lock(&base.join("publication.lock"))?;
+        publication.lock()?;
+        // The pointer is authoritative. Leftover generations were either
+        // interrupted before publication or replaced by a later commit.
+        for entry in fs::read_dir(&base)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_str().is_some_and(generation_name)
+                && entry.path() != writer.root
+                && entry.path().parent() == Some(base.as_path())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        drop(publication);
+        let staged = tempfile::Builder::new()
+            .prefix(".generation-")
+            .tempdir_in(&base)?;
+        link_database(&writer.root, staged.path())?;
+        Ok(Self {
+            store: Store {
+                root: staged.path().to_owned(),
+                copy_on_write: true,
+                ..writer
+            },
+            base,
+            staged,
+        })
+    }
+
+    pub fn commit(self) -> Result<()> {
+        let mut pointer = tempfile::NamedTempFile::new_in(&self.base)?;
+        let name = self
+            .staged
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid transaction generation path")?;
+        pointer.write_all(name.as_bytes())?;
+        pointer.as_file().sync_all()?;
+        // Keep the new generation before publishing it. A process exit
+        // before the rename leaves the previous pointer intact.
+        let _published = self.staged.keep();
+        let publication = open_lock(&self.base.join("publication.lock"))?;
+        publication.lock()?;
+        pointer.persist(self.base.join("current-generation"))?;
+        Ok(())
+    }
+}
+
+fn generation_name(name: &str) -> bool {
+    name.strip_prefix(".generation-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn current_generation(base: &Path) -> Result<PathBuf> {
+    match fs::read_to_string(base.join("current-generation")) {
+        Ok(name) if generation_name(&name) && base.join(&name).is_dir() => Ok(base.join(name)),
+        Ok(_) => Err("invalid current database generation".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(base.to_owned()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn link_database(source: &Path, destination: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let extension = Path::new(&name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if entry.file_type()?.is_file()
+            && (matches!(extension, "schema" | "rows" | "indexes-dirty")
+                || extension.starts_with("idx-") && !extension.ends_with("-building"))
+        {
+            let destination = destination.join(name);
+            if fs::hard_link(entry.path(), &destination).is_err() {
+                fs::copy(entry.path(), destination)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open_lock(path: &Path) -> std::io::Result<File> {
@@ -56,14 +154,20 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
 impl Store {
     pub fn open(path: &Path, read_only: bool) -> Result<Self> {
         fs::create_dir_all(path)?;
-        let lock = open_lock(&path.join("database.lock"))?;
+        let lock_name = if read_only {
+            "publication.lock"
+        } else {
+            "database.lock"
+        };
+        let lock = open_lock(&path.join(lock_name))?;
         if !read_only {
             lock.lock()
                 .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
             return Ok(Self {
-                root: path.to_owned(),
+                root: current_generation(path)?,
                 _snapshot: None,
                 _lock: lock,
+                copy_on_write: false,
             });
         }
 
@@ -73,28 +177,13 @@ impl Store {
         let snapshot = tempfile::Builder::new()
             .prefix(".snapshot-")
             .tempdir_in(path)?;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let extension = Path::new(&name)
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("");
-            if entry.file_type()?.is_file()
-                && (matches!(extension, "schema" | "rows" | "indexes-dirty")
-                    || extension.starts_with("idx-") && !extension.ends_with("-building"))
-            {
-                let destination = snapshot.path().join(name);
-                if fs::hard_link(entry.path(), &destination).is_err() {
-                    fs::copy(entry.path(), destination)?;
-                }
-            }
-        }
+        link_database(&current_generation(path)?, snapshot.path())?;
         drop(lock);
         Ok(Self {
             root: snapshot.path().to_owned(),
             _snapshot: Some(snapshot),
             _lock: snapshot_lock,
+            copy_on_write: false,
         })
     }
 
@@ -131,7 +220,7 @@ impl Store {
         // Active readers hold hard-linked snapshots. Append to a replacement
         // file while any reader can still see the current version.
         let snapshots = open_lock(&self.root.join("snapshots.lock"))?;
-        if snapshots.try_lock().is_err() {
+        if self.copy_on_write || snapshots.try_lock().is_err() {
             let live = self.path(table, "rows");
             let staged = self.path(table, "rows-building");
             let mut file = File::create(&staged)?;
@@ -494,6 +583,51 @@ mod tests {
         assert_eq!(
             Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
             rows(&[99, 100])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_published_generations_survive_restart() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let tx = Transaction::begin(path)?;
+        tx.store.create(
+            "t",
+            &[Column {
+                name: "id".into(),
+                kind: Kind::Int,
+            }],
+        )?;
+        tx.store.insert("t", &[vec![Value::Int(1)]])?;
+        tx.commit()?;
+        let reader = Store::open(path, true)?;
+
+        let abandoned = Transaction::begin(path)?;
+        abandoned.store.insert("t", &[vec![Value::Int(2)]])?;
+        let Transaction { store, staged, .. } = abandoned;
+        assert_eq!(
+            Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+        let orphan = staged.keep();
+        drop(store);
+        assert!(orphan.is_dir());
+        assert_eq!(
+            Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+        let tx = Transaction::begin(path)?;
+        assert!(!orphan.exists());
+        tx.store.insert("t", &[vec![Value::Int(3)]])?;
+        tx.commit()?;
+        assert_eq!(
+            reader.scan("t", BTreeMap::new())?.rows,
+            vec![vec![Value::Int(1)]]
+        );
+        assert_eq!(
+            Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
+            vec![vec![Value::Int(1)], vec![Value::Int(3)]]
         );
         Ok(())
     }
