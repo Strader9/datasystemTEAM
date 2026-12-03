@@ -99,7 +99,17 @@ impl Transaction {
         let _published = self.staged.keep();
         let publication = open_lock(&self.base.join("publication.lock"))?;
         publication.lock()?;
+        let previous = current_generation(&self.base)?;
         pointer.persist(self.base.join("current-generation"))?;
+        drop(publication);
+        if previous.parent() == Some(self.base.as_path())
+            && previous
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(generation_name)
+        {
+            let _ = fs::remove_dir_all(previous);
+        }
         Ok(())
     }
 }
@@ -255,10 +265,10 @@ impl Store {
         Ok(())
     }
 
-    fn deleted_records(&self, table: &str) -> Result<HashSet<u64>> {
+    fn deletion_files(&self, table: &str) -> Result<Vec<PathBuf>> {
         let prefix = self.path(table, "deleted-");
         let prefix = prefix.file_name().unwrap().to_string_lossy();
-        let mut deleted = HashSet::new();
+        let mut files = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             if entry.file_type()?.is_file()
@@ -268,15 +278,54 @@ impl Store {
                     .strip_prefix(prefix.as_ref())
                     .is_some_and(valid_suffix)
             {
-                let data = fs::read(entry.path())?;
-                let (records, rest) = data.as_chunks::<8>();
-                if !rest.is_empty() {
-                    return Err("incomplete deletion segment".into());
-                }
-                deleted.extend(records.iter().copied().map(u64::from_le_bytes));
+                files.push(entry.path());
             }
         }
+        Ok(files)
+    }
+
+    fn deleted_records(&self, table: &str) -> Result<HashSet<u64>> {
+        let mut deleted = HashSet::new();
+        for path in self.deletion_files(table)? {
+            let data = fs::read(path)?;
+            let (records, rest) = data.as_chunks::<8>();
+            if !rest.is_empty() {
+                return Err("incomplete deletion segment".into());
+            }
+            deleted.extend(records.iter().copied().map(u64::from_le_bytes));
+        }
         Ok(deleted)
+    }
+
+    pub fn compact(&self, table: &str) -> Result<(usize, u64, u64)> {
+        let schema = self.schema(table)?;
+        let indexes = self.indexed_columns(table, &schema)?;
+        let mut data = self.table_file(table)?;
+        let before = data.count;
+        let mut rows = 0;
+        let staged = self.path(table, "rows-building");
+        let mut compacted = File::create(&staged)?;
+        let mut packer = PagePacker::new(&mut compacted);
+        for id in 0..before {
+            for (_, row) in data.read(id, None)? {
+                packer.push(&row, &schema)?;
+                rows += 1;
+            }
+        }
+        packer.finish()?;
+        compacted.sync_all()?;
+        let after = compacted.metadata()?.len() / PAGE_SIZE as u64;
+        drop(compacted);
+        drop(data);
+        fs::rename(staged, self.path(table, "rows"))?;
+        for (_, segment) in self.append_segments(table)? {
+            fs::remove_file(segment)?;
+        }
+        for marker in self.deletion_files(table)? {
+            fs::remove_file(marker)?;
+        }
+        self.rebuild_indexes(table, &indexes)?;
+        Ok((rows, before, after))
     }
 
     fn indexed_columns(&self, table: &str, schema: &[Column]) -> Result<Vec<usize>> {
@@ -686,10 +735,31 @@ fn record_range(page: &[u8], offset: usize) -> Result<std::ops::Range<usize>> {
 }
 
 fn encode_pages(rows: &[Row], schema: &[Column]) -> Result<Vec<u8>> {
-    let mut pages = Vec::new();
-    let mut page = [0u8; PAGE_SIZE];
-    let mut end = 2;
+    let mut data = Vec::new();
+    let mut packer = PagePacker::new(&mut data);
     for row in rows {
+        packer.push(row, schema)?;
+    }
+    packer.finish()?;
+    Ok(data)
+}
+
+struct PagePacker<W> {
+    writer: W,
+    page: [u8; PAGE_SIZE],
+    end: usize,
+}
+
+impl<W: Write> PagePacker<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            page: [0; PAGE_SIZE],
+            end: 2,
+        }
+    }
+
+    fn push(&mut self, row: &Row, schema: &[Column]) -> Result<()> {
         if row.len() != schema.len()
             || !row.iter().zip(schema).all(|(value, column)| {
                 matches!(
@@ -704,24 +774,29 @@ fn encode_pages(rows: &[Row], schema: &[Column]) -> Result<Vec<u8>> {
         if bytes.len() + 4 > PAGE_SIZE {
             return Err("row exceeds page capacity".into());
         }
-        if end + 2 + bytes.len() > PAGE_SIZE {
-            finish_page(&mut pages, &mut page, end);
-            end = 2;
+        if self.end + 2 + bytes.len() > PAGE_SIZE {
+            self.flush_page()?;
         }
-        page[end..end + 2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
-        page[end + 2..end + 2 + bytes.len()].copy_from_slice(&bytes);
-        end += 2 + bytes.len();
+        self.page[self.end..self.end + 2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+        self.page[self.end + 2..self.end + 2 + bytes.len()].copy_from_slice(&bytes);
+        self.end += 2 + bytes.len();
+        Ok(())
     }
-    if end > 2 {
-        finish_page(&mut pages, &mut page, end);
-    }
-    Ok(pages)
-}
 
-fn finish_page(pages: &mut Vec<u8>, page: &mut [u8; PAGE_SIZE], end: usize) {
-    page[..2].copy_from_slice(&(end as u16).to_le_bytes());
-    pages.extend_from_slice(page);
-    page.fill(0);
+    fn flush_page(&mut self) -> Result<()> {
+        self.page[..2].copy_from_slice(&(self.end as u16).to_le_bytes());
+        self.writer.write_all(&self.page)?;
+        self.page.fill(0);
+        self.end = 2;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if self.end > 2 {
+            self.flush_page()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -821,6 +896,47 @@ mod tests {
             Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
             vec![vec![Value::Int(1)], vec![Value::Int(3)]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_keeps_old_snapshots_and_reclaims_dead_pages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let schema = [
+            Column {
+                name: "id".into(),
+                kind: Kind::Int,
+            },
+            Column {
+                name: "body".into(),
+                kind: Kind::Text,
+            },
+        ];
+        let rows: Vec<_> = (0..12)
+            .map(|id| vec![Value::Int(id), Value::Text("x".repeat(3000))])
+            .collect();
+        let tx = Transaction::begin(path)?;
+        tx.store.create("t", &schema)?;
+        tx.store.insert("t", &rows)?;
+        tx.store.create_index("t", "id")?;
+        tx.commit()?;
+        let snapshot = Store::open(path, true)?;
+        let tx = Transaction::begin(path)?;
+        let deleted = (0..10)
+            .map(|id| crate::index::record_pointer(id, 2))
+            .collect::<Result<Vec<_>>>()?;
+        tx.store.apply_changes("t", &deleted, &[])?;
+        tx.commit()?;
+        let previous = current_generation(path)?;
+        let tx = Transaction::begin(path)?;
+        assert_eq!(tx.store.compact("t")?, (2, 12, 2));
+        tx.commit()?;
+        assert!(!previous.exists());
+        assert_eq!(snapshot.scan("t", BTreeMap::new())?.rows, rows);
+        let reader = Store::open(path, true)?;
+        assert_eq!(reader.scan("t", BTreeMap::new())?.rows, rows[10..]);
+        assert!(reader.deletion_files("t")?.is_empty());
         Ok(())
     }
 }

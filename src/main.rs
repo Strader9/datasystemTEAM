@@ -212,6 +212,20 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
                 query::modify(store, table, delete.selection.as_ref(), None, use_indexes)?;
             println!("DELETE {affected}");
         }
+        Statement::OptimizeTable {
+            name,
+            on_cluster: None,
+            partition: None,
+            include_final: false,
+            deduplicate: None,
+        } => {
+            let table = query::table_name(&name)?;
+            let (rows, before, after) = store.compact(&table)?;
+            println!(
+                "OPTIMIZE TABLE {table}: live_rows={rows} pages_before={before} pages_after={after} reclaimed_pages={}",
+                before.saturating_sub(after)
+            );
+        }
         Statement::CreateIndex(index) => {
             let [key] = index.columns.as_slice() else {
                 return Err("CREATE INDEX requires one column".into());
