@@ -1,3 +1,4 @@
+import { setupFiles } from './files.js'
 const $ = id => document.getElementById(id)
 const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches
 const node = (tag, text, className) => {
@@ -7,7 +8,7 @@ const node = (tag, text, className) => {
   return element
 }
 
-const views = { query: '查询工作台', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端', discover: '条件发现' }
+const views = { query: '查询工作台', files: '本地文件', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端', discover: '条件发现' }
 let lastPlans
 function show(view) {
   if (!Object.hasOwn(views, view)) return
@@ -55,7 +56,7 @@ function stats(text) {
   }
   return counts
 }
-function compare(auto, full) {
+function compare(auto, full, sql, database) {
   const pair = node('div', undefined, 'pair enter')
   const plans = [auto.text, full.text]
   const totals = plans.map(stats)
@@ -90,27 +91,31 @@ function compare(auto, full) {
     if (motion) requestAnimationFrame(() => requestAnimationFrame(() => { fill.style.width = width }))
     else fill.style.width = width
   })
-  $('comparison').replaceChildren(pair)
+  const source = node('details', undefined, 'plan-source')
+  source.append(node('summary', '查看生成此计划的查询'), node('pre', database + '\n' + sql))
+  $('comparison').replaceChildren(source, pair)
 }
 let busy = false
 async function submit(kind) {
   if (busy) return
-  if (kind === 'run' && terminalTransaction) {
+  if ((kind === 'run' || kind === 'script') && terminalTransaction) {
     show('terminal')
     terminalLine('请在终端中提交或回滚当前事务，再从编辑器执行 SQL。')
     return
   }
   busy = true
   const status = $('status')
-  const buttons = ['demo', 'run', 'compare'].map($)
+  const buttons = ['demo', 'run', 'script', 'compare'].map($)
   buttons.forEach(button => button.disabled = true)
   status.dataset.busy = 'true'
   status.dataset.error = 'false'
-  status.textContent = { demo: '正在创建示例数据库并运行对照…', run: 'SQL 执行中…', compare: '正在运行两种扫描方案…' }[kind]
+  status.textContent = { demo: '正在创建示例数据库并运行对照…', run: 'SQL 执行中…', script: '正在执行整份脚本…', compare: '正在运行两种扫描方案…' }[kind]
+  const sql = $('sql').value
+  const database = $('db').value
   try {
     const response = await fetch('/' + kind, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql: $('sql').value, database: $('db').value }),
+      body: JSON.stringify({ sql, database }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error)
@@ -120,7 +125,7 @@ async function submit(kind) {
       clearDiscovery()
     }
     if (data.result) result(data.result)
-    if (data.auto) lastPlans = [data.auto, data.full]
+    if (data.auto) lastPlans = [data.auto, data.full, data.sql ?? sql, data.database ?? database]
     status.textContent = kind === 'demo' ? '示例完成 · 结果与计划已生成' : '执行完成'
     show(kind === 'demo' && !$('discover').hidden ? 'discover' : kind === 'compare' ? 'plans' : 'results')
     if (kind === 'demo' && !$('discover').hidden) {
@@ -139,7 +144,7 @@ async function submit(kind) {
     buttons.forEach(button => button.disabled = false)
   }
 }
-for (const kind of ['demo', 'run', 'compare']) $(kind).onclick = () => submit(kind)
+for (const kind of ['demo', 'run', 'script', 'compare']) $(kind).onclick = () => submit(kind)
 $('sql').onkeydown = event => {
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
     event.preventDefault()
@@ -222,6 +227,7 @@ window.addEventListener('pagehide', event => {
 })
 
 let discovery
+let discoveryRequest = 0
 const discoveryForm = $('discovery-form')
 const report = $('discovery-report')
 const recheck = $('discovery-check')
@@ -234,13 +240,16 @@ function selection() {
   }
 }
 function clearDiscovery() {
+  discoveryRequest++
   discovery = null
+  discoveryForm.querySelector('button').disabled = false
   recheck.disabled = openQuery.disabled = true
   report.textContent = '等待发现条件。'
 }
 discoveryForm.oninput = clearDiscovery
 $('db').addEventListener('input', clearDiscovery)
 async function discoverRule(check) {
+  const request = ++discoveryRequest
   const database = $('db').value
   const target = selection()
   const payload = check ? { ...target, rule: discovery.rule } : target
@@ -253,6 +262,7 @@ async function discoverRule(check) {
       body: JSON.stringify({ selection: payload, database }),
     })
     const data = await response.json()
+    if (request !== discoveryRequest) return
     if (database !== $('db').value || JSON.stringify(target) !== JSON.stringify(selection())) return clearDiscovery()
     if (!response.ok) throw new Error(data.error)
     if (!check) discovery = data
@@ -272,11 +282,14 @@ async function discoverRule(check) {
     }
     report.replaceChildren(node('code', discovery.rule), metrics, node('p', lines.join('\n')))
   } catch (error) {
+    if (request !== discoveryRequest) return
     if (!check) discovery = null
     report.textContent = error.message
   } finally {
-    button.disabled = false
-    recheck.disabled = openQuery.disabled = !discovery
+    if (request === discoveryRequest) {
+      button.disabled = false
+      recheck.disabled = openQuery.disabled = !discovery
+    }
   }
 }
 discoveryForm.onsubmit = event => {
@@ -306,3 +319,4 @@ function drawTargets() {
 }
 $('discovery-ids').addEventListener('input', drawTargets)
 drawTargets()
+setupFiles({ show, clearDiscovery, drawTargets, hasTransaction: () => terminalTransaction })

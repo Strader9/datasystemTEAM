@@ -118,6 +118,8 @@ pub fn run(store: &Store, request: Request) -> Result<serde_json::Value> {
     }
 
     let mut candidates = vec![baseline.clone()];
+    let mut equalities = Vec::new();
+    let baseline_length = baseline.chars().count();
     for (col, set) in schema.iter().zip(values) {
         let name = ident(&col.name);
         let literals: Vec<_> = set
@@ -128,12 +130,22 @@ pub fn run(store: &Store, request: Request) -> Result<serde_json::Value> {
             })
             .collect();
         if literals.len() == 1 {
-            candidates.push(format!("{name} = {}", literals[0]));
+            let equality = format!("{name} = {}", literals[0]);
+            let length = equality.chars().count();
+            for (previous, previous_length) in &equalities {
+                if length + previous_length + 5 <= baseline_length {
+                    candidates.push(format!("{previous} AND {equality}"));
+                }
+            }
+            if length < baseline_length {
+                equalities.push((equality.clone(), length));
+            }
+            candidates.push(equality);
         } else {
             candidates.push(format!("{name} IN ({})", literals.join(", ")));
             if col.kind == Kind::Int {
                 candidates.push(format!(
-                    "{name} >= {} AND {name} <= {}",
+                    "{name} BETWEEN {} AND {}",
                     literals[0],
                     literals.last().unwrap()
                 ));
@@ -163,6 +175,42 @@ mod tests {
     use super::*;
     use crate::storage::{Column, Transaction};
     use Value::{Int, Text};
+
+    #[test]
+    fn combines_two_shared_attributes_when_each_alone_overselects() -> Result<()> {
+        let db = tempfile::tempdir()?;
+        let tx = Transaction::begin(db.path())?;
+        let schema: Vec<_> = ["id", "x", "y"]
+            .into_iter()
+            .map(|name| Column {
+                name: name.into(),
+                kind: Kind::Int,
+            })
+            .collect();
+        tx.store.create("t", &schema)?;
+        let ids = [100001, 200001, 300001, 400001];
+        let mut rows: Vec<_> = ids
+            .iter()
+            .map(|&id| vec![Int(id), Int(1), Int(2)])
+            .collect();
+        rows.extend([
+            vec![Int(150000), Int(1), Int(0)],
+            vec![Int(350000), Int(0), Int(2)],
+        ]);
+        tx.store.insert("t", &rows)?;
+        let result = run(
+            &tx.store,
+            Request {
+                table: "t".into(),
+                key: "id".into(),
+                ids: ids.iter().map(ToString::to_string).collect(),
+                rule: None,
+            },
+        )?;
+        assert_eq!(result["rule"], "\"x\" = 1 AND \"y\" = 2");
+        assert_eq!(result["audit"]["extra"], 0);
+        Ok(())
+    }
 
     #[test]
     fn finds_exact_rule_then_detects_drift_and_duplicate_keys() -> Result<()> {

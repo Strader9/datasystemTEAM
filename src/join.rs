@@ -40,10 +40,10 @@ pub fn partitioned(
 
     for id in 0..PARTITIONS {
         let left_path = directory.path().join(format!("left-{id}"));
-        if left_path.metadata()?.len() == 0 {
+        let right_path = directory.path().join(format!("right-{id}"));
+        if !left_path.try_exists()? || !right_path.try_exists()? {
             continue;
         }
-        let right_path = directory.path().join(format!("right-{id}"));
         let mut right_reader = BufReader::new(File::open(right_path)?);
         let mut line = Vec::new();
         loop {
@@ -84,9 +84,7 @@ fn partition(
     key: usize,
     hash: &RandomState,
 ) -> Result<u64> {
-    let mut files = (0..PARTITIONS)
-        .map(|id| File::create(root.join(format!("{side}-{id}"))).map(BufWriter::new))
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut files: [Option<BufWriter<File>>; PARTITIONS] = std::array::from_fn(|_| None);
     let mut bytes = 0;
     let mut encoded = Vec::new();
     feed(&mut |row| {
@@ -94,11 +92,17 @@ fn partition(
         encoded.clear();
         serde_json::to_writer(&mut encoded, &row)?;
         encoded.push(b'\n');
-        files[id].write_all(&encoded)?;
+        let file = match &mut files[id] {
+            Some(open) => open,
+            slot @ None => slot.insert(BufWriter::new(File::create(
+                root.join(format!("{side}-{id}")),
+            )?)),
+        };
+        file.write_all(&encoded)?;
         bytes += encoded.len() as u64;
         Ok(())
     })?;
-    for mut file in files {
+    for mut file in files.into_iter().flatten() {
         file.flush()?;
     }
     Ok(bytes)

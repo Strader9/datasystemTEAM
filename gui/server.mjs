@@ -1,9 +1,9 @@
 import { terminal } from './terminal.mjs'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, open, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 
@@ -12,9 +12,13 @@ const exe = join(root, 'target/release/datasystem_team.exe')
 const example = 'SELECT id FROM samples WHERE id IN (3, 5001, 9000);'
 const directory = join(root, 'data')
 
-function execute(sql, compare = false, db = directory, mode = '--workbench') {
+function execute(sql, compare = false, db = directory, mode = '--workbench-json') {
+  return runEngine(sql, [mode, ...(compare ? ['--compare'] : []), db], mode === '--workbench-json')
+}
+
+function runEngine(input, args, tableOutput = false) {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, [mode, ...(compare ? ['--compare'] : []), db], { windowsHide: true })
+    const child = spawn(exe, args, { windowsHide: true })
     const lines = []
     let count = 0
     let stderr = ''
@@ -29,11 +33,13 @@ function execute(sql, compare = false, db = directory, mode = '--workbench') {
     child.on('close', code => {
       clearTimeout(timer)
       if (code !== 0) return reject(new Error(stderr.trim() || '执行中断或超时'))
-      resolve(lines[0] === 'RESULT_TABLE'
-        ? { columns: lines[1].split('\t'), rows: lines.slice(2).map(line => line.split('\t')), total: count - 2 }
-        : { text: lines.join('\n'), warning: stderr.trim() })
+      try {
+        resolve(tableOutput && lines[0] === 'RESULT_JSON'
+          ? { columns: JSON.parse(lines[1]), rows: lines.slice(2).map(line => JSON.parse(line)), total: count - 2 }
+          : { text: lines.join('\n'), warning: [stderr.trim(), count > lines.length ? '输出已截断' : ''].filter(Boolean).join('\n') })
+      } catch (error) { reject(error) }
     })
-    child.stdin.end(sql)
+    child.stdin.end(input)
   })
 }
 
@@ -48,6 +54,33 @@ const assets = {
   '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
   '/app.js': ['app.js', 'text/javascript'],
+  '/files.js': ['files.js', 'text/javascript'],
+}
+
+const uploadLimit = 32 * 1024 * 1024
+async function uploadedFile(req, params) {
+  const ext = params.get('ext')
+  const action = params.get('action')
+  if (!['csv','json','xls','xlsx'].includes(ext) || !['preview','import','sheets'].includes(action)) throw new Error('文件格式或操作无效')
+  const temp = await mkdtemp(join(tmpdir(), 'datasystem-import-'))
+  try {
+    const path = join(temp, 'input.' + ext)
+    const file = await open(path, 'wx')
+    try {
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > uploadLimit) throw Object.assign(new Error('文件超过 32 MiB'), {status:413})
+        await file.writeFile(chunk)
+      }
+    } finally { await file.close() }
+    const db = resolve(params.get('database')?.trim() || directory)
+    const args = action === 'import' ? ['--import-file', db, params.get('table') || '', path]
+      : [action === 'preview' ? '--preview-file' : '--file-sheets', path]
+    if (params.has('sheet')) args.push(params.get('sheet'))
+    const { text } = await runEngine('', args)
+    return JSON.parse(text)
+  } finally { await rm(temp, {recursive:true, force:true}) }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -62,7 +95,12 @@ const server = http.createServer(async (req, res) => {
       const [name, type] = assets[req.url]
       return reply(200, await readFile(new URL(name, import.meta.url)), type + '; charset=utf-8')
     }
-    if (req.method !== 'POST' || !['/run','/compare','/demo','/terminal','/discover'].includes(req.url)) return reply(404, { error: '地址不存在' })
+    const url = new URL(req.url, 'http://' + host)
+    if (req.method === 'POST' && url.pathname === '/file') {
+      if (req.headers.origin !== 'http://' + host || req.headers['content-type'] !== 'application/octet-stream') return reply(403, {error:'仅接受本地工作台请求'})
+      return reply(200, await uploadedFile(req, url.searchParams))
+    }
+    if (req.method !== 'POST' || !['/run','/script','/compare','/demo','/terminal','/discover'].includes(req.url)) return reply(404, { error: '地址不存在' })
     if (req.headers.origin !== 'http://' + host || !req.headers['content-type']?.startsWith('application/json')) {
       return reply(403, { error: '仅接受本地工作台请求' })
     }
@@ -71,7 +109,7 @@ const server = http.createServer(async (req, res) => {
     let bytes = 0
     for await (const chunk of req) {
       bytes += Buffer.byteLength(chunk)
-      if (bytes > 1048576) return reply(413, { error: '请求内容超过 1 MiB' })
+      if (bytes > (req.url === '/script' ? uploadLimit * 2 + 1024 : 1048576)) return reply(413, { error: '请求内容过大' })
       raw += chunk
     }
     const { sql, database, session, selection } = JSON.parse(raw)
@@ -93,10 +131,11 @@ const server = http.createServer(async (req, res) => {
       return reply(200, { sql: example, database: next, result, auto, full })
     }
     if (typeof sql !== 'string' || !sql.trim()) throw new Error('请输入一条 SQL')
+    if (req.url === '/script') return reply(200, {result:await runEngine(sql, [resolve(target)]), database:target})
     if (req.url === '/terminal') return reply(200, await terminal(exe, target, session, sql))
     if (req.url === '/run') return reply(200, { result: await execute(sql, false, target), database: target })
     return reply(200, { ...await comparePlans(sql, target), database: target })
-  } catch (error) { reply(error.code === 'SESSION_CLOSED' ? 410 : 400, { error: error.message }) }
+  } catch (error) { reply(error.code === 'SESSION_CLOSED' ? 410 : error.status || 400, { error: error.message }) }
 })
 server.listen(Number(process.env.DATASYSTEM_GUI_PORT || 0), '127.0.0.1', () => {
   const url = 'http://127.0.0.1:' + server.address().port

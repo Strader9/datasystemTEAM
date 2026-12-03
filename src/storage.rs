@@ -65,18 +65,34 @@ impl Transaction {
         let writer = Store::open(&base, false)?;
         let publication = open_lock(&base.join("publication.lock"))?;
         publication.lock()?;
+        // Readers hold this shared lock until their snapshot is dropped.
+        // Publication is locked here, so no reader can start during cleanup.
+        let snapshots = open_lock(&base.join("snapshots.lock"))?;
+        let reclaim_snapshots = match snapshots.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        };
         // The pointer is authoritative. Leftover generations were either
         // interrupted before publication or replaced by a later commit.
         for entry in fs::read_dir(&base)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
-                && entry.file_name().to_str().is_some_and(generation_name)
+                && entry.file_name().to_str().is_some_and(|name| {
+                    generation_name(name)
+                        || reclaim_snapshots
+                            && name
+                                .strip_prefix(".snapshot-")
+                                .is_some_and(|suffix| suffix.len() == 6 && valid_suffix(suffix))
+                            && entry.path().join(".reader-snapshot").is_file()
+                })
                 && entry.path() != writer.root
                 && entry.path().parent() == Some(base.as_path())
             {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
+        drop(snapshots);
         drop(publication);
         let staged = tempfile::Builder::new()
             .prefix(".generation-")
@@ -219,6 +235,7 @@ impl Store {
         let snapshot = tempfile::Builder::new()
             .prefix(".snapshot-")
             .tempdir_in(path)?;
+        File::create(snapshot.path().join(".reader-snapshot"))?;
         link_database(&current_generation(path)?, snapshot.path())?;
         drop(lock);
         Ok(Self {
@@ -319,8 +336,12 @@ impl Store {
         let mut file = tempfile::Builder::new()
             .prefix(prefix)
             .tempfile_in(&self.root)?;
-        for pointer in deleted {
-            file.write_all(&pointer.to_le_bytes())?;
+        {
+            let mut buffer = std::io::BufWriter::new(file.as_file_mut());
+            for pointer in deleted {
+                buffer.write_all(&pointer.to_le_bytes())?;
+            }
+            buffer.flush()?;
         }
         file.as_file().sync_all()?;
         file.keep()?;
@@ -369,7 +390,7 @@ impl Store {
         let mut compacted = File::create(&staged)?;
         let mut packer = PagePacker::new(&mut compacted);
         for id in 0..before {
-            for (_, row) in data.read(id, None)? {
+            for (_, row) in data.read(id, None, usize::MAX)? {
                 packer.push(&row, &schema)?;
                 rows += 1;
             }
@@ -446,7 +467,7 @@ impl Store {
         let mut table_file = self.table_file(table)?;
         let mut entries = Vec::new();
         for id in start..count {
-            for (offset, row) in table_file.read(id, None)? {
+            for (offset, row) in table_file.read(id, None, usize::MAX)? {
                 let Some(Value::Int(key)) = row.get(index) else {
                     return Err("invalid indexed record".into());
                 };
@@ -556,11 +577,17 @@ impl Store {
     }
 
     fn table_file(&self, table: &str) -> Result<TableFile> {
+        let mut file = self.segment_layout(table)?;
+        file.deleted = self.deleted_records(table)?;
+        Ok(file)
+    }
+
+    fn segment_layout(&self, table: &str) -> Result<TableFile> {
         let mut file = TableFile {
             segments: Vec::new(),
             count: 0,
             open: None,
-            deleted: self.deleted_records(table)?,
+            deleted: HashSet::new(),
         };
         let base = self.path(table, "rows");
         if base.try_exists()? {
@@ -583,7 +610,7 @@ impl Store {
     }
 
     pub fn page_count(&self, table: &str) -> Result<u64> {
-        Ok(self.table_file(table)?.count)
+        Ok(self.segment_layout(table)?.count)
     }
 
     pub fn visit(
@@ -605,7 +632,6 @@ impl Store {
     ) -> Result<ScanStats> {
         let mut scan = ScanStats::default();
         let mut file = self.table_file(table)?;
-        let count = file.count;
         let ranges = if self.path(table, "indexes-dirty").try_exists()? {
             BTreeMap::new()
         } else {
@@ -648,7 +674,7 @@ impl Store {
                     }
                     for (id, offsets) in pages {
                         let selected = (!offsets.is_empty()).then_some(&offsets);
-                        for (offset, row) in file.read(id, selected)? {
+                        for (offset, row) in file.read(id, selected, usize::MAX)? {
                             scan.rows += 1;
                             emit(crate::index::record_pointer(id, offset)?, row)?;
                         }
@@ -658,12 +684,20 @@ impl Store {
                 }
             }
         }
-        for id in 0..count {
-            for (offset, row) in file.read(id, None)? {
-                scan.rows += 1;
-                emit(crate::index::record_pointer(id, offset)?, row)?;
-            }
-            scan.data_pages += 1;
+        file.scan_prefix(usize::MAX, &mut scan, emit)?;
+        Ok(scan)
+    }
+
+    pub fn visit_prefix(
+        &self,
+        table: &str,
+        limit: usize,
+        emit: &mut dyn FnMut(Row) -> Result<()>,
+    ) -> Result<ScanStats> {
+        let mut scan = ScanStats::default();
+        if limit > 0 {
+            self.table_file(table)?
+                .scan_prefix(limit, &mut scan, &mut |_, row| emit(row))?;
         }
         Ok(scan)
     }
@@ -710,6 +744,24 @@ struct TableFile {
 }
 
 impl TableFile {
+    fn scan_prefix(
+        &mut self,
+        limit: usize,
+        scan: &mut ScanStats,
+        emit: &mut dyn FnMut(u64, Row) -> Result<()>,
+    ) -> Result<()> {
+        for id in 0..self.count {
+            if scan.rows == limit {
+                break;
+            }
+            for (offset, row) in self.read(id, None, limit - scan.rows)? {
+                scan.rows += 1;
+                emit(crate::index::record_pointer(id, offset)?, row)?;
+            }
+            scan.data_pages += 1;
+        }
+        Ok(())
+    }
     fn add(&mut self, start: u64, path: PathBuf) -> Result<()> {
         let bytes = fs::metadata(&path)?.len();
         if start != self.count || bytes % PAGE_SIZE as u64 != 0 {
@@ -726,6 +778,7 @@ impl TableFile {
         &mut self,
         id: u64,
         offsets: Option<&BTreeMap<usize, i64>>,
+        limit: usize,
     ) -> Result<Vec<(usize, Row)>> {
         if id >= self.count {
             return Err("data page is out of range".into());
@@ -745,6 +798,7 @@ impl TableFile {
             id,
             offsets,
             &self.deleted,
+            limit,
         )
     }
 }
@@ -755,6 +809,7 @@ fn read_page(
     logical_id: u64,
     selected: Option<&BTreeMap<usize, i64>>,
     deleted: &HashSet<u64>,
+    limit: usize,
 ) -> Result<Vec<(usize, Row)>> {
     let mut page = [0; PAGE_SIZE];
     file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
@@ -782,7 +837,7 @@ fn read_page(
         }
     } else {
         let mut offset = 2;
-        while offset < end {
+        while offset < end && rows.len() < limit {
             let range = record_range(&page[..end], offset)?;
             let next = range.end;
             if !deleted.contains(&crate::index::record_pointer(logical_id, offset)?) {
@@ -1014,6 +1069,29 @@ mod tests {
         let reader = Store::open(path, true)?;
         assert_eq!(reader.scan("t", BTreeMap::new())?.rows, rows[10..]);
         assert!(reader.deletion_files("t")?.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_snapshots_are_reclaimed_only_after_readers_leave() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let reader = Store::open(base.path(), true)?;
+        let abandoned = Store::open(base.path(), true)?;
+        let orphan = abandoned._snapshot.unwrap().keep();
+        drop(abandoned._lock);
+        drop(Transaction::begin(base.path())?);
+        assert!(orphan.exists() && reader.root.exists());
+        drop(reader);
+        let unrelated = base.path().join(".snapshot-abcdef");
+        fs::create_dir(&unrelated)?;
+        drop(Transaction::begin(base.path())?);
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 mod aggregate;
 mod discover;
+mod file_import;
 mod index;
 mod join;
 mod query;
@@ -21,10 +22,29 @@ fn main() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OutputFormat {
+    Text,
+    Workbench,
+    JsonLines,
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if let Some(mode) =
+        args.next_if(|s| s == "--preview-file" || s == "--import-file" || s == "--file-sheets")
+    {
+        return file_import::command(&mode.to_string_lossy(), args.collect());
+    }
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
-    let workbench = args.next_if(|arg| arg == "--workbench").is_some();
+    let format = if args.next_if(|arg| arg == "--workbench-json").is_some() {
+        OutputFormat::JsonLines
+    } else if args.next_if(|arg| arg == "--workbench").is_some() {
+        OutputFormat::Workbench
+    } else {
+        OutputFormat::Text
+    };
+    let workbench = format != OutputFormat::Text;
     let discover = args.next_if(|arg| arg == "--discover").is_some();
     let gui_shell = args.next_if(|arg| arg == "--gui-shell").is_some();
     let shell = args.next_if(|arg| arg == "--shell").is_some();
@@ -69,7 +89,7 @@ fn run() -> Result<()> {
         );
     }
 
-    let statements = Parser::parse_sql(&GenericDialect {}, &sql)?;
+    let statements = Parser::parse_sql(&GenericDialect {}, sql.trim_start_matches('\u{feff}'))?;
     if workbench
         && statements.len() != 1
         && !matches!(statements.first(), Some(Statement::StartTransaction { .. }))
@@ -91,7 +111,7 @@ fn run() -> Result<()> {
         &directory,
         statements,
         use_indexes,
-        workbench,
+        format,
         &mut transaction,
     )?;
     if transaction.is_some() {
@@ -104,7 +124,7 @@ fn run_statements(
     directory: &Path,
     statements: Vec<Statement>,
     use_indexes: bool,
-    workbench: bool,
+    format: OutputFormat,
     transaction: &mut Option<Transaction>,
 ) -> Result<()> {
     for statement in statements {
@@ -136,13 +156,23 @@ fn run_statements(
             }
             statement => {
                 if let Some(transaction) = transaction.as_ref() {
-                    execute(&transaction.store, statement, use_indexes, false)?;
+                    execute(
+                        &transaction.store,
+                        statement,
+                        use_indexes,
+                        OutputFormat::Text,
+                    )?;
                 } else if is_read_only(&statement) {
                     let store = Store::open(directory, true)?;
-                    execute(&store, statement, use_indexes, workbench)?;
+                    execute(&store, statement, use_indexes, format)?;
                 } else {
                     let transaction = Transaction::begin(directory)?;
-                    execute(&transaction.store, statement, use_indexes, false)?;
+                    execute(
+                        &transaction.store,
+                        statement,
+                        use_indexes,
+                        OutputFormat::Text,
+                    )?;
                     transaction.commit()?;
                 }
             }
@@ -173,7 +203,13 @@ fn gui_terminal(directory: &Path, use_indexes: bool) -> Result<()> {
             _ => Parser::parse_sql(&GenericDialect {}, &command.sql)
                 .map_err(Into::into)
                 .and_then(|statements| {
-                    run_statements(directory, statements, use_indexes, false, &mut transaction)
+                    run_statements(
+                        directory,
+                        statements,
+                        use_indexes,
+                        OutputFormat::Text,
+                        &mut transaction,
+                    )
                 }),
         };
         if let Err(error) = result {
@@ -237,15 +273,8 @@ fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
                     continue;
                 }
                 ".tables" => {
-                    let snapshot;
-                    let store = if let Some(tx) = &transaction {
-                        &tx.store
-                    } else {
-                        snapshot = Store::open(directory, true)?;
-                        &snapshot
-                    };
-                    for table in store.tables()? {
-                        println!("{table}");
+                    if let Err(error) = terminal_tables(directory, transaction.as_ref()) {
+                        eprintln!("error: {error}");
                     }
                     continue;
                 }
@@ -272,7 +301,13 @@ fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
         let result = Parser::parse_sql(&GenericDialect {}, &pending)
             .map_err(Into::into)
             .and_then(|statements| {
-                run_statements(directory, statements, use_indexes, false, &mut transaction)
+                run_statements(
+                    directory,
+                    statements,
+                    use_indexes,
+                    OutputFormat::Text,
+                    &mut transaction,
+                )
             });
         pending.clear();
         if let Err(error) = result {
@@ -332,7 +367,12 @@ fn is_read_only(statement: &Statement) -> bool {
     }
 }
 
-fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bool) -> Result<()> {
+fn execute(
+    store: &Store,
+    statement: Statement,
+    use_indexes: bool,
+    format: OutputFormat,
+) -> Result<()> {
     match statement {
         Statement::CreateTable(table) => {
             let name = query::table_name(&table.name)?;
@@ -368,14 +408,13 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
             println!("CREATE TABLE");
         }
         Statement::Insert(insert) => {
-            if !insert.columns.is_empty()
-                || insert.on.is_some()
+            if insert.on.is_some()
                 || insert.returning.is_some()
                 || insert.overwrite
                 || insert.replace_into
                 || insert.or.is_some()
             {
-                return Err("only positional INSERT INTO ... VALUES is supported".into());
+                return Err("only INSERT INTO ... VALUES is supported".into());
             }
             let name = query::table_name(&insert.table_name)?;
             let source = insert.source.ok_or("INSERT requires VALUES")?;
@@ -383,11 +422,38 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
             let SetExpr::Values(values) = *source.body else {
                 return Err("INSERT requires VALUES".into());
             };
-            let rows = values
+            let mut rows = values
                 .rows
                 .iter()
                 .map(|row| row.iter().map(query::literal).collect())
                 .collect::<Result<Vec<storage::Row>>>()?;
+            if !insert.columns.is_empty() {
+                let schema = store.schema(&name)?;
+                let names: Vec<_> = insert.columns.iter().map(query::identifier).collect();
+                if names.len() != schema.len() {
+                    return Err("INSERT requires every column exactly once".into());
+                }
+                let order: Vec<_> = schema
+                    .iter()
+                    .map(|column| {
+                        names
+                            .iter()
+                            .position(|name| name == &column.name)
+                            .ok_or_else(|| format!("missing INSERT column: {}", column.name))
+                    })
+                    .collect::<std::result::Result<_, _>>()?;
+                for row in &mut rows {
+                    if row.len() != names.len() {
+                        return Err("INSERT column count mismatch".into());
+                    }
+                    let mut values = std::mem::take(row);
+                    row.extend(
+                        order
+                            .iter()
+                            .map(|&i| std::mem::replace(&mut values[i], storage::Value::Null)),
+                    );
+                }
+            }
             store.insert(&name, &rows)?;
             println!("INSERT {}", rows.len());
         }
@@ -490,12 +556,24 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
                 Some(&mut |output| {
                     match output {
                         query::QueryOutput::Headings(headings) => {
-                            if workbench {
+                            if format == OutputFormat::JsonLines {
+                                writeln!(stdout, "RESULT_JSON")?;
+                                serde_json::to_writer(&mut stdout, headings)?;
+                                writeln!(stdout)?;
+                                return Ok(());
+                            }
+                            if format == OutputFormat::Workbench {
                                 writeln!(stdout, "RESULT_TABLE")?;
                             }
                             writeln!(stdout, "{}", headings.join("\t"))?;
                         }
                         query::QueryOutput::Row(row) => {
+                            if format == OutputFormat::JsonLines {
+                                let cells: Vec<_> = row.iter().map(ToString::to_string).collect();
+                                serde_json::to_writer(&mut stdout, &cells)?;
+                                writeln!(stdout)?;
+                                return Ok(());
+                            }
                             for (index, value) in row.iter().enumerate() {
                                 if index > 0 {
                                     stdout.write_all(b"\t")?;

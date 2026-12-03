@@ -106,9 +106,17 @@ impl Groups {
                 let run = self.flush()?;
                 self.add_run(run)?;
             }
-            let mut runs = self.runs.into_iter().flatten();
+            let mut runs = self.runs.into_iter().flatten().peekable();
             let mut merged = runs.next().expect("at least one spilled run");
-            for run in runs {
+            while let Some(run) = runs.next() {
+                if runs.peek().is_none() {
+                    merge_records(&merged, &run, |(key, state)| {
+                        emit(key, state)?;
+                        count += 1;
+                        Ok(())
+                    })?;
+                    return Ok((count, self.spill_bytes));
+                }
                 merged = merge_runs(merged, run, &mut self.spill_bytes)?;
             }
             let mut records = read_run(&merged)?;
@@ -138,14 +146,26 @@ fn write_record(writer: &mut impl Write, record: &Record) -> Result<()> {
 }
 
 fn merge_runs(left: NamedTempFile, right: NamedTempFile, bytes: &mut u64) -> Result<NamedTempFile> {
-    let mut left_records = read_run(&left)?;
-    let mut right_records = read_run(&right)?;
-    let mut a = next_record(&mut left_records)?;
-    let mut b = next_record(&mut right_records)?;
     let mut merged = tempfile::Builder::new()
         .prefix("datasystem-groups-")
         .tempfile()?;
     let mut writer = BufWriter::new(merged.as_file_mut());
+    merge_records(&left, &right, |record| write_record(&mut writer, &record))?;
+    writer.flush()?;
+    drop(writer);
+    *bytes += merged.as_file().metadata()?.len();
+    Ok(merged)
+}
+
+fn merge_records(
+    left: &NamedTempFile,
+    right: &NamedTempFile,
+    mut emit: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    let mut left_records = read_run(left)?;
+    let mut right_records = read_run(right)?;
+    let mut a = next_record(&mut left_records)?;
+    let mut b = next_record(&mut right_records)?;
     while let (Some((left_key, _)), Some((right_key, _))) = (&a, &b) {
         let record = match left_key.cmp(right_key) {
             std::cmp::Ordering::Less => {
@@ -163,7 +183,7 @@ fn merge_runs(left: NamedTempFile, right: NamedTempFile, bytes: &mut u64) -> Res
                 (key, state)
             }
         };
-        write_record(&mut writer, &record)?;
+        emit(record)?;
     }
     for record in a
         .into_iter()
@@ -172,12 +192,9 @@ fn merge_runs(left: NamedTempFile, right: NamedTempFile, bytes: &mut u64) -> Res
         .chain(left_records)
         .chain(right_records)
     {
-        write_record(&mut writer, &record?)?;
+        emit(record?)?;
     }
-    writer.flush()?;
-    drop(writer);
-    *bytes += merged.as_file().metadata()?.len();
-    Ok(merged)
+    Ok(())
 }
 
 #[cfg(test)]

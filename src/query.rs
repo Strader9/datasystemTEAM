@@ -14,7 +14,7 @@ struct Field {
     kind: Kind,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Scalar {
     Column(usize),
     Literal(Value),
@@ -55,6 +55,32 @@ impl Predicate {
     fn bind(expr: &Expr, fields: &[Field]) -> Result<Self> {
         match expr {
             Expr::Nested(inner) => Self::bind(inner, fields),
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                use BinaryOperator::{Gt, GtEq, Lt, LtEq};
+                let value = bind(expr, fields)?;
+                let low = bind(low, fields)?;
+                let high = bind(high, fields)?;
+                if value.kind(fields) != low.kind(fields) || value.kind(fields) != high.kind(fields)
+                {
+                    return Err("BETWEEN operands must have the same type".into());
+                }
+                let lower = Box::new(Self::Compare(
+                    value.clone(),
+                    if *negated { Lt } else { GtEq },
+                    low,
+                ));
+                let upper = Box::new(Self::Compare(value, if *negated { Gt } else { LtEq }, high));
+                Ok(if *negated {
+                    Self::Or(lower, upper)
+                } else {
+                    Self::And(lower, upper)
+                })
+            }
             Expr::InList {
                 expr,
                 list,
@@ -109,6 +135,30 @@ impl Predicate {
             Self::And(left, right) => {
                 left.ranges(ranges);
                 right.ranges(ranges);
+                return;
+            }
+            Self::Or(left, right) => {
+                let mut lhs = IndexRanges::new();
+                let mut rhs = IndexRanges::new();
+                left.ranges(&mut lhs);
+                right.ranges(&mut rhs);
+                for (column, mut bounds) in lhs {
+                    if let Some(other) = rhs.remove(&column) {
+                        bounds.extend(other);
+                        bounds.sort_unstable();
+                        let mut union: Vec<(i64, i64)> = Vec::new();
+                        for (lo, hi) in bounds {
+                            if let Some(last) = union.last_mut()
+                                && lo <= last.1.saturating_add(1)
+                            {
+                                last.1 = last.1.max(hi);
+                            } else {
+                                union.push((lo, hi));
+                            }
+                        }
+                        intersect_ranges(ranges, column, union);
+                    }
+                }
                 return;
             }
             Self::In(Scalar::Column(column), values, false)
@@ -338,6 +388,7 @@ pub fn modify(
 
     let mut replacement = Vec::new();
     let mut deleted = Vec::new();
+    let mut matched = 0;
     let mut ranges = BTreeMap::new();
     if use_indexes && let Some(filter) = &filter {
         filter.ranges(&mut ranges);
@@ -348,8 +399,14 @@ pub fn modify(
         {
             return Ok(());
         }
-        deleted.push(pointer);
+        matched += 1;
         if let Some(updates) = &updates {
+            if updates
+                .iter()
+                .all(|(col, expr)| &row[*col] == expr.get(&row))
+            {
+                return Ok(());
+            }
             // Each assignment reads the original row, including column swaps.
             let values: Vec<_> = updates
                 .iter()
@@ -360,12 +417,13 @@ pub fn modify(
             }
             replacement.push(row);
         }
+        deleted.push(pointer);
         Ok(())
     })?;
     if !deleted.is_empty() {
         store.apply_changes(&table, &deleted, &replacement)?;
     }
-    Ok(deleted.len())
+    Ok(matched)
 }
 
 fn bind_assignments(assignments: &[Assignment], fields: &[Field]) -> Result<Vec<(usize, Scalar)>> {
@@ -651,7 +709,7 @@ pub fn execute(
     };
     let mut scanned = 0;
     let mut kept = 0;
-    let mut stats = plan.run(store, budget, &mut |row| {
+    let mut consume = |row: Row| {
         scanned += 1;
         if let Some(filter) = &filter
             && !filter.matches(&row)?
@@ -678,7 +736,16 @@ pub fn execute(
             result.push(projected, kept - 1)?;
         }
         Ok(())
-    })?;
+    };
+    let mut stats = match (&plan, limit) {
+        (Plan::Scan { table, .. }, Some(n))
+            if filter.is_none() && !aggregate && sort_keys.is_empty() =>
+        {
+            let needed = if n == 0 { 0 } else { offset.saturating_add(n) };
+            Stats::scan(table, &store.visit_prefix(table, needed, &mut consume)?)
+        }
+        _ => plan.run(store, budget, &mut consume)?,
+    };
     if filter.is_some() {
         stats = Stats::operator("Filter", scanned, kept, vec![stats]);
     }
