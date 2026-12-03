@@ -12,9 +12,9 @@ const exe = join(root, 'target/release/datasystem_team.exe')
 const example = 'SELECT id FROM samples WHERE id IN (3, 5001, 9000);'
 const directory = join(root, 'data')
 
-function execute(sql, compare = false, db = directory) {
+function execute(sql, compare = false, db = directory, mode = '--workbench') {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, ['--workbench', ...(compare ? ['--compare'] : []), db], { windowsHide: true })
+    const child = spawn(exe, [mode, ...(compare ? ['--compare'] : []), db], { windowsHide: true })
     const lines = []
     let count = 0
     let stderr = ''
@@ -62,24 +62,32 @@ const server = http.createServer(async (req, res) => {
       const [name, type] = assets[req.url]
       return reply(200, await readFile(new URL(name, import.meta.url)), type + '; charset=utf-8')
     }
-    if (req.method !== 'POST' || !['/run','/compare','/demo','/terminal'].includes(req.url)) return reply(404, { error: '地址不存在' })
+    if (req.method !== 'POST' || !['/run','/compare','/demo','/terminal','/discover'].includes(req.url)) return reply(404, { error: '地址不存在' })
     if (req.headers.origin !== 'http://' + host || !req.headers['content-type']?.startsWith('application/json')) {
       return reply(403, { error: '仅接受本地工作台请求' })
     }
-      req.setEncoding('utf8')
+    req.setEncoding('utf8')
     let raw = ''
+    let bytes = 0
     for await (const chunk of req) {
+      bytes += Buffer.byteLength(chunk)
+      if (bytes > 1048576) return reply(413, { error: '请求内容超过 1 MiB' })
       raw += chunk
-      if (raw.length > 1048576) throw new Error('SQL 输入超过 1 MiB')
     }
-    const { sql, database, session } = JSON.parse(raw)
+    const { sql, database, session, selection } = JSON.parse(raw)
     const target = typeof database === 'string' && database.trim() ? database.trim() : directory
+    if (req.url === '/discover') {
+      const result = await execute(JSON.stringify(selection ?? null), false, target, '--discover')
+      return reply(200, JSON.parse(result.text))
+    }
     if (req.url === '/demo') {
       const next = await mkdtemp(join(tmpdir(), 'datasystem-nexus-'))
       await execute('CREATE TABLE samples (id INT, amount INT);', false, next)
       const records = Array.from({ length: 10000 }, (_, i) => '(' + (i + 1) + ',' + ((i + 1) * 3) + ')')
       await execute('INSERT INTO samples VALUES ' + records.join(',') + ';', false, next)
       await execute('CREATE INDEX samples_id ON samples(id);', false, next)
+      await execute("CREATE TABLE shipments (id INT, zone INT, batch TEXT);", false, next)
+      await execute("INSERT INTO shipments VALUES (103,2,'Q7'),(404,2,'A1'),(519,2,'Q7'),(812,1,'A1'),(2407,2,'Q7');", false, next)
       const result = await execute(example, false, next)
       const { auto, full } = await comparePlans(example, next)
       return reply(200, { sql: example, database: next, result, auto, full })
@@ -88,7 +96,7 @@ const server = http.createServer(async (req, res) => {
     if (req.url === '/terminal') return reply(200, await terminal(exe, target, session, sql))
     if (req.url === '/run') return reply(200, { result: await execute(sql, false, target), database: target })
     return reply(200, { ...await comparePlans(sql, target), database: target })
-  } catch (error) { reply(400, { error: error.message }) }
+  } catch (error) { reply(error.code === 'SESSION_CLOSED' ? 410 : 400, { error: error.message }) }
 })
 server.listen(Number(process.env.DATASYSTEM_GUI_PORT || 0), '127.0.0.1', () => {
   const url = 'http://127.0.0.1:' + server.address().port

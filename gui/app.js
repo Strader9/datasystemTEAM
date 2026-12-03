@@ -7,7 +7,7 @@ const node = (tag, text, className) => {
   return element
 }
 
-const views = { query: '查询工作台', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端' }
+const views = { query: '查询工作台', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端', discover: '条件发现' }
 let lastPlans
 function show(view) {
   if (!Object.hasOwn(views, view)) return
@@ -115,11 +115,21 @@ async function submit(kind) {
     const data = await response.json()
     if (!response.ok) throw new Error(data.error)
     if (data.sql) $('sql').value = data.sql
-    if (data.database) $('db').value = data.database
+    if (data.database && data.database !== $('db').value) {
+      $('db').value = data.database
+      clearDiscovery()
+    }
     if (data.result) result(data.result)
     if (data.auto) lastPlans = [data.auto, data.full]
     status.textContent = kind === 'demo' ? '示例完成 · 结果与计划已生成' : '执行完成'
-    show(kind === 'compare' ? 'plans' : 'results')
+    show(kind === 'demo' && !$('discover').hidden ? 'discover' : kind === 'compare' ? 'plans' : 'results')
+    if (kind === 'demo' && !$('discover').hidden) {
+      $('discovery-table').value = 'shipments'
+      $('discovery-key').value = 'id'
+      $('discovery-ids').value = '103, 519, 2407'
+      drawTargets()
+      await discoverRule(false)
+    }
   } catch (error) {
     status.dataset.error = 'true'
     status.textContent = error.message
@@ -168,6 +178,10 @@ async function terminalRun(sql) {
       body: JSON.stringify({ sql, database, session: terminalSession }),
     })
     const data = await response.json()
+    if (response.status === 410) {
+      terminalSession = null
+      terminalTransaction = false
+    }
     if (!response.ok) throw new Error(data.error)
     terminalSession = data.session || null
     terminalDatabase = terminalSession ? database : ''
@@ -176,10 +190,6 @@ async function terminalRun(sql) {
     if (data.truncated) terminalLine('输出已截断。')
   } catch (error) {
     terminalLine(error.message)
-    if (error.message.includes('会话')) {
-      terminalSession = null
-      terminalTransaction = false
-    }
   } finally {
     $('terminal-prompt').textContent = terminalTransaction ? 'tx>' : 'db>'
     terminalLabel()
@@ -204,3 +214,95 @@ $('terminal-input').onkeydown = event => {
   }
 }
 $('terminal-reset').onclick = () => terminalRun('.quit')
+
+window.addEventListener('pagehide', event => {
+  if (event.persisted || !terminalSession) return
+  const body = JSON.stringify({ session: terminalSession, sql: '.quit' })
+  navigator.sendBeacon('/terminal', new Blob([body], { type: 'application/json' }))
+})
+
+let discovery
+const discoveryForm = $('discovery-form')
+const report = $('discovery-report')
+const recheck = $('discovery-check')
+const openQuery = $('discovery-open')
+function selection() {
+  return {
+    table: $('discovery-table').value.trim(),
+    key: $('discovery-key').value.trim(),
+    ids: $('discovery-ids').value.trim().split(/[\s,，]+/).filter(Boolean),
+  }
+}
+function clearDiscovery() {
+  discovery = null
+  recheck.disabled = openQuery.disabled = true
+  report.textContent = '等待发现条件。'
+}
+discoveryForm.oninput = clearDiscovery
+$('db').addEventListener('input', clearDiscovery)
+async function discoverRule(check) {
+  const database = $('db').value
+  const target = selection()
+  const payload = check ? { ...target, rule: discovery.rule } : target
+  const button = discoveryForm.querySelector('button')
+  button.disabled = recheck.disabled = openQuery.disabled = true
+  report.textContent = check ? '正在检查最新数据…' : '正在比较候选条件…'
+  try {
+    const response = await fetch('/discover', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ selection: payload, database }),
+    })
+    const data = await response.json()
+    if (database !== $('db').value || JSON.stringify(target) !== JSON.stringify(selection())) return clearDiscovery()
+    if (!response.ok) throw new Error(data.error)
+    if (!check) discovery = data
+    const { matched, extra, missing, extra_example, missing_example } = data.audit
+    const metrics = node('div', undefined, 'audit-metrics')
+    for (const [label, value] of [['命中目标', matched], ['多选行', extra], ['漏选目标', missing]]) {
+      const cell = node('div')
+      cell.append(node('strong', String(value)), node('span', label))
+      metrics.append(cell)
+    }
+    const lines = []
+    if (extra) lines.push('多选示例 ID：' + extra_example)
+    if (missing) lines.push('漏选示例 ID：' + missing_example)
+    if (!check && discovery.counterexample) {
+      const rejected = discovery.counterexample
+      lines.push('已排除 ' + rejected.rule + '，它还会选中 ID ' + rejected.audit.extra_example + '。')
+    }
+    report.replaceChildren(node('code', discovery.rule), metrics, node('p', lines.join('\n')))
+  } catch (error) {
+    if (!check) discovery = null
+    report.textContent = error.message
+  } finally {
+    button.disabled = false
+    recheck.disabled = openQuery.disabled = !discovery
+  }
+}
+discoveryForm.onsubmit = event => {
+  event.preventDefault()
+  discoverRule(false)
+}
+recheck.onclick = () => discoverRule(true)
+openQuery.onclick = () => {
+  $('sql').value = discovery.sql
+  show('query')
+}
+
+function drawTargets() {
+  const ids = selection().ids.filter(id => /^-?\d{1,19}$/.test(id)).slice(0, 256).map(BigInt)
+  const sorted = [...new Set(ids)].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+  const min = sorted[0], max = sorted.at(-1)
+  $('target-count').textContent = sorted.length + ' 个目标'
+  $('target-min').textContent = min?.toString() ?? '—'
+  $('target-max').textContent = max?.toString() ?? '—'
+  const marks = sorted.map(id => {
+    const marker = node('i')
+    marker.style.left = (min === max ? 50 : Number((id - min) * 10000n / (max - min)) / 100) + '%'
+    marker.title = id.toString()
+    return marker
+  })
+  $('target-plot').replaceChildren(...marks)
+}
+$('discovery-ids').addEventListener('input', drawTargets)
+drawTargets()

@@ -395,20 +395,19 @@ fn bind_assignments(assignments: &[Assignment], fields: &[Field]) -> Result<Vec<
 }
 
 pub fn plain_query(query: &Query) -> Result<()> {
-    if query.order_by.is_some() || query.limit.is_some() {
-        return Err("ORDER BY and LIMIT are unsupported in INSERT".into());
+    if query.order_by.is_some() || query.limit.is_some() || query.offset.is_some() {
+        return Err("ORDER BY, LIMIT and OFFSET are unsupported in INSERT".into());
     }
     check_query(query)
 }
 
 fn check_query(query: &Query) -> Result<()> {
     if query.with.is_some()
-        || query.offset.is_some()
         || query.fetch.is_some()
         || !query.limit_by.is_empty()
         || !query.locks.is_empty()
     {
-        return Err("WITH, OFFSET, FETCH, LIMIT BY and locking clauses are unsupported".into());
+        return Err("WITH, FETCH, LIMIT BY and locking clauses are unsupported".into());
     }
     Ok(())
 }
@@ -556,6 +555,12 @@ pub fn execute(
         output.push(bind_output(expr, &fields)?);
     }
     let limit = query.limit.as_ref().map(nonnegative_integer).transpose()?;
+    let offset = query
+        .offset
+        .as_ref()
+        .map(|clause| nonnegative_integer(&clause.value))
+        .transpose()?
+        .unwrap_or(0);
     let sort_keys = if let Some(order) = &query.order_by {
         if limit.is_none() || order.interpolate.is_some() || order.exprs.is_empty() {
             return Err("ORDER BY requires LIMIT and explicit sort keys".into());
@@ -578,9 +583,12 @@ pub fn execute(
     } else {
         Vec::new()
     };
-    let top = limit
-        .filter(|_| !sort_keys.is_empty())
-        .map(|n| TopN::new(&sort_keys, n));
+    let top = limit.filter(|_| !sort_keys.is_empty()).map(|n| {
+        TopN::new(
+            &sort_keys,
+            if n == 0 { 0 } else { offset.saturating_add(n) },
+        )
+    });
     let group_keys = match &select.group_by {
         GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => keys
             .iter()
@@ -639,7 +647,7 @@ pub fn execute(
         sink,
         limit,
         top,
-        seen: 0,
+        offset,
     };
     let mut scanned = 0;
     let mut kept = 0;
@@ -657,7 +665,7 @@ pub fn execute(
                 .map(|expr| expr.get(&row).clone())
                 .collect();
             groups.entry(key)?.add(&row, &output)?;
-        } else if result.wants_row() {
+        } else if result.wants_row(kept - 1) {
             let projected: Row = output
                 .iter()
                 .map(|item| {
@@ -667,7 +675,7 @@ pub fn execute(
                     expr.get(&row).clone()
                 })
                 .collect();
-            result.push(projected)?;
+            result.push(projected, kept - 1)?;
         }
         Ok(())
     })?;
@@ -677,6 +685,7 @@ pub fn execute(
     if !aggregate {
         return result.finish(Stats::operator("Projection", kept, kept, vec![stats]), kept);
     }
+    let mut group_ordinal = 0;
     let (group_count, spill_bytes) = groups.finish(|key, group| {
         let row = output
             .iter()
@@ -700,7 +709,12 @@ pub fn execute(
                 Ok(value)
             })
             .collect::<Result<Row>>()?;
-        result.push(row)
+        let ordinal = group_ordinal;
+        group_ordinal += 1;
+        if result.wants_row(ordinal) {
+            result.push(row, ordinal)?;
+        }
+        Ok(())
     })?;
     let name = if spill_bytes > 0 {
         "External Group Aggregate"
@@ -759,36 +773,35 @@ struct ResultStream<'a, 'sink, 'keys> {
     sink: Option<&'a mut OutputSink<'sink>>,
     limit: Option<usize>,
     top: Option<TopN<'keys>>,
-    seen: usize,
+    offset: usize,
 }
 
 impl ResultStream<'_, '_, '_> {
-    fn wants_row(&self) -> bool {
+    fn wants_row(&self, ordinal: usize) -> bool {
         if self.top.is_some() {
             self.limit != Some(0)
         } else {
-            self.sink.is_some() && self.limit.is_none_or(|limit| self.seen < limit)
+            self.sink.is_some()
+                && ordinal >= self.offset
+                && self.limit.is_none_or(|limit| ordinal - self.offset < limit)
         }
     }
 
-    fn push(&mut self, row: Row) -> Result<()> {
+    fn push(&mut self, row: Row, ordinal: usize) -> Result<()> {
         if let Some(top) = &mut self.top {
-            top.push(row, self.seen);
-        } else if self.limit.is_none_or(|limit| self.seen < limit)
-            && let Some(sink) = &mut self.sink
-        {
+            top.push(row, ordinal);
+        } else if let Some(sink) = &mut self.sink {
             sink(QueryOutput::Row(&row))?;
         }
-        self.seen += 1;
         Ok(())
     }
 
     fn finish(mut self, child: Stats, count: usize) -> Result<Stats> {
-        let Some(limit) = self.limit else {
+        if self.limit.is_none() && self.offset == 0 {
             return Ok(child);
-        };
+        }
         let name = if let Some(top) = self.top {
-            for row in top.sorted() {
+            for row in top.sorted().skip(self.offset) {
                 if let Some(sink) = &mut self.sink {
                     sink(QueryOutput::Row(&row))?;
                 }
@@ -797,7 +810,13 @@ impl ResultStream<'_, '_, '_> {
         } else {
             "Limit"
         };
-        Ok(Stats::operator(name, count, count.min(limit), vec![child]))
+        let remaining = count.saturating_sub(self.offset);
+        let returned = self.limit.map_or(remaining, |limit| remaining.min(limit));
+        let mut stats = Stats::operator(name, count, returned, vec![child]);
+        if self.offset > 0 {
+            stats.detail.push_str(&format!(" offset={}", self.offset));
+        }
+        Ok(stats)
     }
 }
 

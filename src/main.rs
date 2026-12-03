@@ -1,4 +1,5 @@
 mod aggregate;
+mod discover;
 mod index;
 mod join;
 mod query;
@@ -24,6 +25,7 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
     let workbench = args.next_if(|arg| arg == "--workbench").is_some();
+    let discover = args.next_if(|arg| arg == "--discover").is_some();
     let gui_shell = args.next_if(|arg| arg == "--gui-shell").is_some();
     let shell = args.next_if(|arg| arg == "--shell").is_some();
     let maintain = args.next_if(|arg| arg == "--maintain").is_some();
@@ -32,6 +34,15 @@ fn run() -> Result<()> {
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| "data".into());
+    if discover {
+        if args.next().is_some() || workbench || gui_shell || shell || maintain || compare {
+            return Err("usage: datasystem_team --discover [data-directory]".into());
+        }
+        let request = serde_json::from_reader(io::stdin().lock())?;
+        let snapshot = Store::open(&directory, true)?;
+        println!("{}", discover::run(&snapshot, request)?);
+        return Ok(());
+    }
     if shell || maintain || gui_shell {
         if args.next().is_some() || compare || workbench {
             return Err(

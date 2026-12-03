@@ -5,11 +5,12 @@ import { createInterface } from 'node:readline'
 const sessions = new Map()
 const idle = 5 * 60_000
 
-function close(id) {
+async function close(id) {
   const state = sessions.get(id)
   if (!state) return
   sessions.delete(id)
-  state.child.kill()
+  state.child.stdin.end()
+  await state.closed
 }
 
 setInterval(() => {
@@ -22,12 +23,13 @@ function start(exe, database) {
   if (sessions.size >= 16) throw new Error('终端会话已满，请关闭闲置会话')
   const id = randomUUID()
   const child = spawn(exe, ['--gui-shell', database], { windowsHide: true })
-  const state = { child, database, touched: Date.now(), pending: null, error: '' }
+  const closed = new Promise(resolve => child.once('close', resolve))
+  const state = { child, closed, database, touched: Date.now(), pending: null, error: '' }
   sessions.set(id, state)
   function failed(error) {
     if (state.pending) {
       clearTimeout(state.pending.timer)
-      state.pending.reject(error)
+      state.pending.reject(Object.assign(new Error(error.message), { code: 'SESSION_CLOSED' }))
       state.pending = null
     }
     sessions.delete(id)
@@ -54,12 +56,14 @@ function start(exe, database) {
   return id
 }
 
-export function terminal(exe, database, session, sql) {
+export async function terminal(exe, database, session, sql) {
   if (sql.trim() === '.quit' || sql.trim() === '.exit') {
-    close(session)
+    await close(session)
     return { closed: true, output: '会话已关闭，未提交的事务已回滚。' }
   }
-  if (session && !sessions.has(session)) throw new Error('终端会话已失效，请重新连接')
+  if (session && !sessions.has(session)) {
+    throw Object.assign(new Error('终端会话已失效，请重新连接'), { code: 'SESSION_CLOSED' })
+  }
   const id = session || start(exe, database)
   const state = sessions.get(id)
   if (state.database !== database) throw new Error('数据库目录已变更，请先关闭旧终端会话')
@@ -67,8 +71,9 @@ export function terminal(exe, database, session, sql) {
   return new Promise((resolve, reject) => {
     const token = randomUUID()
     const timer = setTimeout(() => {
-      reject(new Error('终端命令超时，会话已关闭'))
-      close(id)
+      sessions.delete(id)
+      state.child.kill()
+      reject(Object.assign(new Error('终端命令超时，会话已关闭'), { code: 'SESSION_CLOSED' }))
     }, 120_000)
     state.pending = { token, output: [], characters: 0, truncated: false, resolve, reject, timer }
     state.child.stdin.write(JSON.stringify({ id: token, sql }) + '\n')
