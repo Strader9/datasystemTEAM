@@ -24,6 +24,7 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
     let workbench = args.next_if(|arg| arg == "--workbench").is_some();
+    let compare = args.next_if(|arg| arg == "--compare").is_some();
     let directory = args
         .next()
         .map(PathBuf::from)
@@ -36,7 +37,7 @@ fn run() -> Result<()> {
     }
     if args.next().is_some() {
         return Err(
-            "usage: datasystem_team [--no-index] [--workbench] [data-directory] [sql-file]".into(),
+            "usage: datasystem_team [--no-index] [--workbench] [--compare] [data-directory] [sql-file]".into(),
         );
     }
 
@@ -44,7 +45,22 @@ fn run() -> Result<()> {
     if workbench && statements.len() != 1 {
         return Err("the workbench executes one SQL statement at a time".into());
     }
-    let store = Store::open(&directory)?;
+    if compare {
+        let [Statement::Query(query)] = statements.as_slice() else {
+            return Err("plan comparison accepts one SELECT statement".into());
+        };
+        let snapshot = Store::open(&directory, true)?;
+        query::execute(&snapshot, query, true, None)?.print(0);
+        println!("PLAN_SEPARATOR");
+        query::execute(&snapshot, query, false, None)?.print(0);
+        return Ok(());
+    }
+    let read_only = statements.iter().all(|statement| match statement {
+        Statement::Query(_) => true,
+        Statement::Explain { statement, .. } => matches!(statement.as_ref(), Statement::Query(_)),
+        _ => false,
+    });
+    let store = Store::open(&directory, read_only)?;
     for statement in statements {
         match statement {
             Statement::CreateTable(table) => {

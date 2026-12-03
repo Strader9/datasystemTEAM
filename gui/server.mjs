@@ -9,12 +9,11 @@ import { createInterface } from 'node:readline'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const exe = join(root, 'target/release/datasystem_team.exe')
 const example = 'SELECT id FROM samples WHERE id IN (3, 5001, 9000);'
-let directory = join(root, 'data')
-let busy = false
+const directory = join(root, 'data')
 
-function execute(sql, full = false, db = directory) {
+function execute(sql, compare = false, db = directory) {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, [...(full ? ['--no-index'] : []), '--workbench', db], { windowsHide: true })
+    const child = spawn(exe, ['--workbench', ...(compare ? ['--compare'] : []), db], { windowsHide: true })
     const lines = []
     let count = 0
     let stderr = ''
@@ -35,6 +34,13 @@ function execute(sql, full = false, db = directory) {
     })
     child.stdin.end(sql)
   })
+}
+
+async function comparePlans(sql, db) {
+  const { text } = await execute(sql, true, db)
+  const [auto, full] = text.split('\nPLAN_SEPARATOR\n')
+  if (full === undefined) throw new Error('执行计划输出不完整')
+  return { auto: { text: auto }, full: { text: full } }
 }
 
 const assets = {
@@ -59,34 +65,27 @@ const server = http.createServer(async (req, res) => {
     if (req.headers.origin !== 'http://' + host || !req.headers['content-type']?.startsWith('application/json')) {
       return reply(403, { error: '仅接受本地工作台请求' })
     }
-    if (busy) return reply(409, { error: '另一条查询正在执行' })
-    busy = true
-    try {
       req.setEncoding('utf8')
-      let raw = ''
-      for await (const chunk of req) {
-        raw += chunk
-        if (raw.length > 1048576) throw new Error('SQL 输入超过 1 MiB')
-      }
-      const { sql, database } = JSON.parse(raw)
-      const target = typeof database === 'string' && database.trim() ? database.trim() : directory
-      if (req.url === '/demo') {
-        const next = await mkdtemp(join(tmpdir(), 'datasystem-nexus-'))
-        await execute('CREATE TABLE samples (id INT, amount INT);', false, next)
-        const records = Array.from({ length: 10000 }, (_, i) => '(' + (i + 1) + ',' + ((i + 1) * 3) + ')')
-        await execute('INSERT INTO samples VALUES ' + records.join(',') + ';', false, next)
-        await execute('CREATE INDEX samples_id ON samples(id);', false, next)
-        const result = await execute(example, false, next)
-        const auto = await execute('EXPLAIN ANALYZE ' + example, false, next)
-        const full = await execute('EXPLAIN ANALYZE ' + example, true, next)
-        directory = next
-        return reply(200, { sql: example, database: next, result, auto, full })
-      }
-      if (typeof sql !== 'string' || !sql.trim()) throw new Error('请输入一条 SQL')
-      if (req.url === '/run') return reply(200, { result: await execute(sql, false, target), database: target })
-      const explain = 'EXPLAIN ANALYZE ' + sql
-      return reply(200, { auto: await execute(explain, false, target), full: await execute(explain, true, target), database: target })
-    } finally { busy = false }
+    let raw = ''
+    for await (const chunk of req) {
+      raw += chunk
+      if (raw.length > 1048576) throw new Error('SQL 输入超过 1 MiB')
+    }
+    const { sql, database } = JSON.parse(raw)
+    const target = typeof database === 'string' && database.trim() ? database.trim() : directory
+    if (req.url === '/demo') {
+      const next = await mkdtemp(join(tmpdir(), 'datasystem-nexus-'))
+      await execute('CREATE TABLE samples (id INT, amount INT);', false, next)
+      const records = Array.from({ length: 10000 }, (_, i) => '(' + (i + 1) + ',' + ((i + 1) * 3) + ')')
+      await execute('INSERT INTO samples VALUES ' + records.join(',') + ';', false, next)
+      await execute('CREATE INDEX samples_id ON samples(id);', false, next)
+      const result = await execute(example, false, next)
+      const { auto, full } = await comparePlans(example, next)
+      return reply(200, { sql: example, database: next, result, auto, full })
+    }
+    if (typeof sql !== 'string' || !sql.trim()) throw new Error('请输入一条 SQL')
+    if (req.url === '/run') return reply(200, { result: await execute(sql, false, target), database: target })
+    return reply(200, { ...await comparePlans(sql, target), database: target })
   } catch (error) { reply(400, { error: error.message }) }
 })
 server.listen(Number(process.env.DATASYSTEM_GUI_PORT || 0), '127.0.0.1', () => {

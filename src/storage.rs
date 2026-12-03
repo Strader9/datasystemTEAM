@@ -40,23 +40,61 @@ pub struct Column {
 
 pub struct Store {
     root: PathBuf,
+    _snapshot: Option<tempfile::TempDir>,
     _lock: File,
 }
 
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, read_only: bool) -> Result<Self> {
         fs::create_dir_all(path)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.join("database.lock"))?;
-        lock.try_lock()
-            .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
+        let lock = open_lock(&path.join("database.lock"))?;
+        if !read_only {
+            lock.lock()
+                .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
+            return Ok(Self {
+                root: path.to_owned(),
+                _snapshot: None,
+                _lock: lock,
+            });
+        }
+
+        lock.lock_shared()?;
+        let snapshot_lock = open_lock(&path.join("snapshots.lock"))?;
+        snapshot_lock.lock_shared()?;
+        let snapshot = tempfile::Builder::new()
+            .prefix(".snapshot-")
+            .tempdir_in(path)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let extension = Path::new(&name)
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            if entry.file_type()?.is_file()
+                && (matches!(extension, "schema" | "rows" | "indexes-dirty")
+                    || extension.starts_with("idx-") && !extension.ends_with("-building"))
+            {
+                let destination = snapshot.path().join(name);
+                if fs::hard_link(entry.path(), &destination).is_err() {
+                    fs::copy(entry.path(), destination)?;
+                }
+            }
+        }
+        drop(lock);
         Ok(Self {
-            root: path.to_owned(),
-            _lock: lock,
+            root: snapshot.path().to_owned(),
+            _snapshot: Some(snapshot),
+            _lock: snapshot_lock,
         })
     }
 
@@ -90,6 +128,23 @@ impl Store {
         let schema = self.schema(table)?;
         let pages = encode_pages(rows, &schema)?;
         let indexes = self.indexed_columns(table, &schema)?;
+        // Active readers hold hard-linked snapshots. Append to a replacement
+        // file while any reader can still see the current version.
+        let snapshots = open_lock(&self.root.join("snapshots.lock"))?;
+        if snapshots.try_lock().is_err() {
+            let live = self.path(table, "rows");
+            let staged = self.path(table, "rows-building");
+            let mut file = File::create(&staged)?;
+            if let Some((mut original, _)) = self.table_file(table)? {
+                std::io::copy(&mut original, &mut file)?;
+            }
+            file.write_all(&pages)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(staged, live)?;
+            self.refresh_indexes(table, &indexes);
+            return Ok(());
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -386,4 +441,60 @@ fn finish_page(pages: &mut Vec<u8>, page: &mut [u8; PAGE_SIZE], end: usize) {
     page[..2].copy_from_slice(&(end as u16).to_le_bytes());
     pages.extend_from_slice(page);
     page.fill(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_keep_their_snapshot_during_indexed_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let rows = |values: &[i64]| {
+            values
+                .iter()
+                .map(|&id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        };
+        {
+            let writer = Store::open(path, false)?;
+            writer.create(
+                "t",
+                &[Column {
+                    name: "id".into(),
+                    kind: Kind::Int,
+                }],
+            )?;
+            for id in 0..12 {
+                writer.insert("t", &rows(&[id]))?;
+            }
+            writer.create_index("t", "id")?;
+        }
+        let first = Store::open(path, true)?;
+        let second = Store::open(path, true)?;
+        let ranges = || BTreeMap::from([(0, vec![(0, 0), (99, 99)])]);
+        {
+            let writer = Store::open(path, false)?;
+            writer.insert("t", &rows(&[99]))?;
+            assert_eq!(writer.scan("t", ranges())?.rows, rows(&[0, 99]));
+            writer.replace_rows("t", &rows(&[99, 100]))?;
+        }
+        let mut result = Vec::new();
+        let stats = first.visit("t", ranges(), None, &mut |row| {
+            result.push(row);
+            Ok(())
+        })?;
+        assert!(stats.index_pages > 0);
+        assert_eq!(result, rows(&[0]));
+        assert_eq!(
+            second.scan("t", BTreeMap::new())?.rows,
+            rows(&(0..12).collect::<Vec<_>>())
+        );
+        assert_eq!(
+            Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
+            rows(&[99, 100])
+        );
+        Ok(())
+    }
 }
