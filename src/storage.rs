@@ -42,7 +42,6 @@ pub struct Store {
     root: PathBuf,
     _snapshot: Option<tempfile::TempDir>,
     _lock: File,
-    copy_on_write: bool,
 }
 
 pub struct Transaction {
@@ -78,7 +77,6 @@ impl Transaction {
         Ok(Self {
             store: Store {
                 root: staged.path().to_owned(),
-                copy_on_write: true,
                 ..writer
             },
             base,
@@ -131,6 +129,7 @@ fn link_database(source: &Path, destination: &Path) -> Result<()> {
             .unwrap_or("");
         if entry.file_type()?.is_file()
             && (matches!(extension, "schema" | "rows" | "indexes-dirty")
+                || segment_start(extension).is_some()
                 || extension.starts_with("idx-") && !extension.ends_with("-building"))
         {
             let destination = destination.join(name);
@@ -167,7 +166,6 @@ impl Store {
                 root: current_generation(path)?,
                 _snapshot: None,
                 _lock: lock,
-                copy_on_write: false,
             });
         }
 
@@ -183,7 +181,6 @@ impl Store {
             root: snapshot.path().to_owned(),
             _snapshot: Some(snapshot),
             _lock: snapshot_lock,
-            copy_on_write: false,
         })
     }
 
@@ -216,40 +213,29 @@ impl Store {
     pub fn insert(&self, table: &str, rows: &[Row]) -> Result<()> {
         let schema = self.schema(table)?;
         let pages = encode_pages(rows, &schema)?;
-        let indexes = self.indexed_columns(table, &schema)?;
-        // Active readers hold hard-linked snapshots. Append to a replacement
-        // file while any reader can still see the current version.
-        let snapshots = open_lock(&self.root.join("snapshots.lock"))?;
-        if self.copy_on_write || snapshots.try_lock().is_err() {
-            let live = self.path(table, "rows");
-            let staged = self.path(table, "rows-building");
-            let mut file = File::create(&staged)?;
-            if let Some((mut original, _)) = self.table_file(table)? {
-                std::io::copy(&mut original, &mut file)?;
-            }
-            file.write_all(&pages)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(staged, live)?;
-            self.refresh_indexes(table, &indexes);
+        if pages.is_empty() {
             return Ok(());
         }
+        let indexes = self.indexed_columns(table, &schema)?;
+        let first_page = self.page_count(table)?;
+        let segment = self.path(table, &format!("rows-{first_page:020}"));
         let mut file = OpenOptions::new()
-            .create(true)
             .write(true)
-            .truncate(false)
-            .open(self.path(table, "rows"))?;
-        let original_length = file.seek(SeekFrom::End(0))?;
-        if original_length % PAGE_SIZE as u64 != 0 {
-            return Err("incomplete data page".into());
-        }
-        if let Err(error) = file.write_all(&pages).and_then(|()| file.sync_all()) {
-            file.set_len(original_length)?;
-            file.sync_all()?;
-            return Err(error.into());
-        }
+            .create_new(true)
+            .open(segment)?;
+        file.write_all(&pages)?;
+        file.sync_all()?;
         drop(file);
-        self.refresh_indexes(table, &indexes);
+        let count = first_page + (pages.len() / PAGE_SIZE) as u64;
+        for index in indexes {
+            self.build_index_range(
+                table,
+                index,
+                first_page,
+                &self.delta_path(table, index, first_page),
+                count,
+            )?;
+        }
         Ok(())
     }
 
@@ -269,6 +255,9 @@ impl Store {
             File::create(self.path(table, "indexes-dirty"))?.sync_all()?;
         }
         fs::rename(staged, self.path(table, "rows"))?;
+        for (_, segment) in self.append_segments(table)? {
+            fs::remove_file(segment)?;
+        }
         self.refresh_indexes(table, &indexes);
         Ok(())
     }
@@ -316,37 +305,148 @@ impl Store {
     }
 
     fn build_index(&self, table: &str, index: usize) -> Result<()> {
+        let count = self.page_count(table)?;
+        self.build_index_range(table, index, 0, &self.index_path(table, index), count)?;
+        for (_, path) in self.delta_indexes(table, index)? {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn build_index_range(
+        &self,
+        table: &str,
+        index: usize,
+        start: u64,
+        path: &Path,
+        count: u64,
+    ) -> Result<()> {
         let mut table_file = self.table_file(table)?;
         let mut entries = Vec::new();
-        if let Some((file, count)) = &mut table_file {
-            for id in 0..*count {
-                for (offset, row) in read_page(file, id, None)? {
-                    let Some(Value::Int(key)) = row.get(index) else {
-                        return Err("invalid indexed record".into());
-                    };
-                    entries.push((*key, crate::index::record_pointer(id, offset)?));
-                }
+        for id in start..count {
+            for (offset, row) in table_file.read(id, None)? {
+                let Some(Value::Int(key)) = row.get(index) else {
+                    return Err("invalid indexed record".into());
+                };
+                entries.push((*key, crate::index::record_pointer(id, offset)?));
             }
         }
-        let count = table_file.map_or(0, |(_, count)| count);
-        crate::index::build(&self.index_path(table, index), count, entries)
+        crate::index::build(path, count, entries)
     }
 
     fn index_path(&self, table: &str, column: usize) -> PathBuf {
         self.path(table, &format!("idx-{column}"))
     }
 
-    fn table_file(&self, table: &str) -> Result<Option<(File, u64)>> {
-        let file = match File::open(self.path(table, "rows")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let length = file.metadata()?.len();
-        if length % PAGE_SIZE as u64 != 0 {
-            return Err("incomplete data page".into());
+    fn delta_path(&self, table: &str, column: usize, start: u64) -> PathBuf {
+        self.path(table, &format!("idx-{column}-delta-{start:020}"))
+    }
+
+    fn delta_indexes(&self, table: &str, column: usize) -> Result<Vec<(u64, PathBuf)>> {
+        let base = self.index_path(table, column);
+        self.numbered_files(&base, "-delta-")
+    }
+
+    fn lookup_index(
+        &self,
+        table: &str,
+        column: usize,
+        file: &TableFile,
+        bounds: &[(i64, i64)],
+        covering: bool,
+    ) -> Result<crate::index::Lookup> {
+        use crate::index::Lookup;
+        let mut deltas = self.delta_indexes(table, column)?;
+        let base = self.index_path(table, column);
+        if deltas.is_empty() {
+            return crate::index::lookup(&base, file.count, bounds, covering);
         }
-        Ok(Some((file, length / PAGE_SIZE as u64)))
+        deltas.insert(0, (0, base));
+        let mut pages = BTreeMap::new();
+        let mut index_only = covering;
+        let mut reads = 0;
+        for (position, (start, path)) in deltas.iter().enumerate() {
+            let end = deltas
+                .get(position + 1)
+                .map_or(file.count, |(next, _)| *next);
+            if position > 0 {
+                let slot = file
+                    .segments
+                    .binary_search_by_key(start, |(start, _)| *start);
+                let Ok(slot) = slot else {
+                    return Ok(Lookup::Unavailable);
+                };
+                let segment_end = file
+                    .segments
+                    .get(slot + 1)
+                    .map_or(file.count, |(next, _)| *next);
+                if segment_end != end {
+                    return Ok(Lookup::Unavailable);
+                }
+            }
+            match crate::index::lookup_component(path, end, file.count, bounds, covering, false)? {
+                Lookup::Unavailable => return Ok(Lookup::Unavailable),
+                Lookup::ScanTable { reads: extra } => {
+                    return Ok(Lookup::ScanTable {
+                        reads: reads + extra,
+                    });
+                }
+                Lookup::Found {
+                    pages: hits,
+                    reads: extra,
+                    index_only: covered,
+                } => {
+                    pages.extend(hits);
+                    index_only &= covered;
+                    reads += extra;
+                    let data_reads = if index_only { 0 } else { pages.len() as u64 };
+                    if reads.saturating_add(data_reads) >= file.count {
+                        return Ok(Lookup::ScanTable { reads });
+                    }
+                }
+            }
+        }
+        Ok(Lookup::Found {
+            pages,
+            reads,
+            index_only,
+        })
+    }
+
+    fn append_segments(&self, table: &str) -> Result<Vec<(u64, PathBuf)>> {
+        self.numbered_files(&self.path(table, "rows"), "-")
+    }
+
+    fn numbered_files(&self, base: &Path, separator: &str) -> Result<Vec<(u64, PathBuf)>> {
+        let prefix = format!("{}{separator}", base.file_name().unwrap().to_string_lossy());
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix))
+                && let Some(start) = parse_segment_number(suffix)
+            {
+                segments.push((start, entry.path()));
+            }
+        }
+        segments.sort_unstable_by_key(|(start, _)| *start);
+        Ok(segments)
+    }
+
+    fn table_file(&self, table: &str) -> Result<TableFile> {
+        let mut file = TableFile {
+            segments: Vec::new(),
+            count: 0,
+            open: None,
+        };
+        let base = self.path(table, "rows");
+        if base.try_exists()? {
+            file.add(0, base)?;
+        }
+        for (start, segment) in self.append_segments(table)? {
+            file.add(start, segment)?;
+        }
+        Ok(file)
     }
 
     pub fn scan(&self, table: &str, ranges: IndexRanges) -> Result<Scan> {
@@ -359,7 +459,7 @@ impl Store {
     }
 
     pub fn page_count(&self, table: &str) -> Result<u64> {
-        Ok(self.table_file(table)?.map_or(0, |(_, pages)| pages))
+        Ok(self.table_file(table)?.count)
     }
 
     pub fn visit(
@@ -370,9 +470,8 @@ impl Store {
         emit: &mut dyn FnMut(Row) -> Result<()>,
     ) -> Result<ScanStats> {
         let mut scan = ScanStats::default();
-        let Some((mut file, count)) = self.table_file(table)? else {
-            return Ok(scan);
-        };
+        let mut file = self.table_file(table)?;
+        let count = file.count;
         let ranges = if self.path(table, "indexes-dirty").try_exists()? {
             BTreeMap::new()
         } else {
@@ -381,12 +480,7 @@ impl Store {
         for (column, bounds) in ranges {
             use crate::index::Lookup;
             let coverage = covered.filter(|&(indexed, _)| indexed == column);
-            match crate::index::lookup(
-                &self.index_path(table, column),
-                count,
-                &bounds,
-                coverage.is_some(),
-            )? {
+            match self.lookup_index(table, column, &file, &bounds, coverage.is_some())? {
                 Lookup::Unavailable => continue,
                 Lookup::ScanTable { reads } => {
                     scan.index_pages = reads;
@@ -416,7 +510,7 @@ impl Store {
                     }
                     for (id, offsets) in pages {
                         let selected = (!offsets.is_empty()).then_some(&offsets);
-                        for (_, row) in read_page(&mut file, id, selected)? {
+                        for (_, row) in file.read(id, selected)? {
                             scan.rows += 1;
                             emit(row)?;
                         }
@@ -427,7 +521,7 @@ impl Store {
             }
         }
         for id in 0..count {
-            for (_, row) in read_page(&mut file, id, None)? {
+            for (_, row) in file.read(id, None)? {
                 scan.rows += 1;
                 emit(row)?;
             }
@@ -450,6 +544,56 @@ pub struct ScanStats {
     pub index_probes: usize,
     pub index_fallback: bool,
     pub index_only: bool,
+}
+
+fn parse_segment_number(value: &str) -> Option<u64> {
+    (value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn segment_start(extension: &str) -> Option<u64> {
+    parse_segment_number(extension.strip_prefix("rows-")?)
+}
+
+struct TableFile {
+    segments: Vec<(u64, PathBuf)>,
+    count: u64,
+    open: Option<(usize, File)>,
+}
+
+impl TableFile {
+    fn add(&mut self, start: u64, path: PathBuf) -> Result<()> {
+        let bytes = fs::metadata(&path)?.len();
+        if start != self.count || bytes % PAGE_SIZE as u64 != 0 {
+            return Err(format!("invalid or noncontiguous page segment {}", path.display()).into());
+        }
+        if bytes != 0 {
+            self.count += bytes / PAGE_SIZE as u64;
+            self.segments.push((start, path));
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        id: u64,
+        offsets: Option<&BTreeMap<usize, i64>>,
+    ) -> Result<Vec<(usize, Row)>> {
+        if id >= self.count {
+            return Err("data page is out of range".into());
+        }
+        let slot = self.segments.partition_point(|(start, _)| *start <= id) - 1;
+        let (start, path) = &self.segments[slot];
+        if self
+            .open
+            .as_ref()
+            .is_none_or(|(current, _)| *current != slot)
+        {
+            self.open = Some((slot, File::open(path)?));
+        }
+        read_page(&mut self.open.as_mut().unwrap().1, id - start, offsets)
+    }
 }
 
 fn read_page(

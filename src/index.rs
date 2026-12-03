@@ -112,6 +112,17 @@ pub fn lookup(
     ranges: &[(i64, i64)],
     covering: bool,
 ) -> Result<Lookup> {
+    lookup_component(path, data_pages, data_pages, ranges, covering, true)
+}
+
+pub fn lookup_component(
+    path: &Path,
+    covered_pages: u64,
+    data_pages: u64,
+    ranges: &[(i64, i64)],
+    covering: bool,
+    whole_index: bool,
+) -> Result<Lookup> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -125,7 +136,7 @@ pub fn lookup(
     if !legacy && &header[..8] != MAGIC {
         return Err("invalid index header".into());
     }
-    if number(&header[8..16]) != data_pages {
+    if number(&header[8..16]) != covered_pages {
         return Ok(Lookup::Unavailable);
     }
 
@@ -139,7 +150,7 @@ pub fn lookup(
             .get(ranges.partition_point(|&(_, high)| high < min)..)
             .and_then(|candidates| candidates.first());
         match relevant {
-            Some(&(low, high)) if !index_only && low <= min && high >= max => {
+            Some(&(low, high)) if !index_only && whole_index && low <= min && high >= max => {
                 return Ok(Lookup::ScanTable { reads: 1 });
             }
             Some(&(low, _)) if low <= max => {}
