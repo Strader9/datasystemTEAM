@@ -1,3 +1,4 @@
+import { terminal } from './terminal.mjs'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { mkdtemp, readFile } from 'node:fs/promises'
@@ -61,7 +62,7 @@ const server = http.createServer(async (req, res) => {
       const [name, type] = assets[req.url]
       return reply(200, await readFile(new URL(name, import.meta.url)), type + '; charset=utf-8')
     }
-    if (req.method !== 'POST' || !['/run','/compare','/demo'].includes(req.url)) return reply(404, { error: '地址不存在' })
+    if (req.method !== 'POST' || !['/run','/compare','/demo','/terminal'].includes(req.url)) return reply(404, { error: '地址不存在' })
     if (req.headers.origin !== 'http://' + host || !req.headers['content-type']?.startsWith('application/json')) {
       return reply(403, { error: '仅接受本地工作台请求' })
     }
@@ -71,7 +72,7 @@ const server = http.createServer(async (req, res) => {
       raw += chunk
       if (raw.length > 1048576) throw new Error('SQL 输入超过 1 MiB')
     }
-    const { sql, database } = JSON.parse(raw)
+    const { sql, database, session } = JSON.parse(raw)
     const target = typeof database === 'string' && database.trim() ? database.trim() : directory
     if (req.url === '/demo') {
       const next = await mkdtemp(join(tmpdir(), 'datasystem-nexus-'))
@@ -84,6 +85,7 @@ const server = http.createServer(async (req, res) => {
       return reply(200, { sql: example, database: next, result, auto, full })
     }
     if (typeof sql !== 'string' || !sql.trim()) throw new Error('请输入一条 SQL')
+    if (req.url === '/terminal') return reply(200, await terminal(exe, target, session, sql))
     if (req.url === '/run') return reply(200, { result: await execute(sql, false, target), database: target })
     return reply(200, { ...await comparePlans(sql, target), database: target })
   } catch (error) { reply(400, { error: error.message }) }

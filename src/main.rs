@@ -24,6 +24,7 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
     let workbench = args.next_if(|arg| arg == "--workbench").is_some();
+    let gui_shell = args.next_if(|arg| arg == "--gui-shell").is_some();
     let shell = args.next_if(|arg| arg == "--shell").is_some();
     let maintain = args.next_if(|arg| arg == "--maintain").is_some();
     let compare = args.next_if(|arg| arg == "--compare").is_some();
@@ -31,13 +32,15 @@ fn run() -> Result<()> {
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| "data".into());
-    if shell || maintain {
+    if shell || maintain || gui_shell {
         if args.next().is_some() || compare || workbench {
             return Err(
                 "usage: datasystem_team [--no-index] --shell|--maintain [data-directory]".into(),
             );
         }
-        return if shell {
+        return if gui_shell {
+            gui_terminal(&directory, use_indexes)
+        } else if shell {
             interactive(&directory, use_indexes)
         } else {
             maintenance(&directory)
@@ -135,6 +138,61 @@ fn run_statements(
         }
     }
 
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalCommand {
+    id: String,
+    sql: String,
+}
+
+fn gui_terminal(directory: &Path, use_indexes: bool) -> Result<()> {
+    let mut transaction = None;
+    for line in io::stdin().lock().lines() {
+        let command: TerminalCommand = serde_json::from_str(&line?)?;
+        let result = match command.sql.trim() {
+            ".help" => {
+                println!(
+                    ".tables   列出数据表\n.help     查看帮助\n支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
+                );
+                Ok(())
+            }
+            ".tables" => terminal_tables(directory, transaction.as_ref()),
+            _ => Parser::parse_sql(&GenericDialect {}, &command.sql)
+                .map_err(Into::into)
+                .and_then(|statements| {
+                    run_statements(directory, statements, use_indexes, false, &mut transaction)
+                }),
+        };
+        if let Err(error) = result {
+            if transaction.take().is_some() {
+                println!("事务已回滚：{error}");
+            } else {
+                println!("错误：{error}");
+            }
+        }
+        println!(
+            "{} {}",
+            command.id,
+            if transaction.is_some() { "tx" } else { "db" }
+        );
+        io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn terminal_tables(directory: &Path, transaction: Option<&Transaction>) -> Result<()> {
+    let snapshot;
+    let store = if let Some(tx) = transaction {
+        &tx.store
+    } else {
+        snapshot = Store::open(directory, true)?;
+        &snapshot
+    };
+    for table in store.tables()? {
+        println!("{table}");
+    }
     Ok(())
 }
 

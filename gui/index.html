@@ -9,6 +9,7 @@
   <nav aria-label="工作台导航">
         <button data-view="query" aria-controls="query" aria-current="page"><span aria-hidden="true">›_</span>查询编辑器</button>
     <button data-view="results" aria-controls="results"><span aria-hidden="true">▤</span>查询结果 <b id="navCount"></b></button>
+    <button data-view="terminal" aria-controls="terminal"><span aria-hidden="true">›</span>SQL 终端</button>
     <button data-view="plans" aria-controls="plans"><span aria-hidden="true">◫</span>执行计划</button>
   </nav>
 </aside>
@@ -21,6 +22,11 @@
   </section>
   <section class="panel results" id="results" hidden><div class="bar"><h2>查询结果</h2><div class="actions"><span id="rowcount"></span><button data-view="query">返回编辑器</button></div></div><div class="scroll" id="table"><p class="empty">运行查询后在此查看记录。</p></div></section>
   <section class="panel" id="plans" hidden><div class="bar"><h2>执行计划对照</h2><button data-view="query">返回编辑器</button></div><div id="comparison"><p class="empty">对 SELECT 查询点击「对比执行计划」，查看数据页、索引页和解码行数。</p></div></section>
+  <section class="panel" id="terminal" hidden>
+    <div class="bar"><div><h2>SQL 终端</h2><span id="terminal-db"></span></div><button id="terminal-reset" disabled>关闭会话</button></div>
+    <pre id="terminal-output" role="log" aria-label="终端输出">输入 SQL 或 .help。按 Enter 执行，Shift+Enter 换行。</pre>
+    <form id="terminal-form"><label for="terminal-input" id="terminal-prompt">db&gt;</label><textarea id="terminal-input" rows="2" spellcheck="false" placeholder="例如 .tables 或 BEGIN;"></textarea><button class="primary" type="submit">执行</button></form>
+  </section>
   <div class="status" id="status" role="status">首次使用可点「运行示例」，自动准备数据和索引。</div>
 </main>
 <script type="module" src="/app.js"></script>

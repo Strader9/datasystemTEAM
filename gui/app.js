@@ -127,3 +127,71 @@ $('sql').onkeydown = event => {
     submit('run')
   }
 }
+
+let terminalSession = null
+let terminalDatabase = ''
+let terminalTransaction = false
+let terminalBusy = false
+
+function terminalLabel() {
+  const directory = terminalSession ? terminalDatabase : $('db').value
+  $('terminal-db').textContent = directory || '默认数据库目录 · data'
+}
+function terminalLine(text) {
+  const output = $('terminal-output')
+  output.append(document.createTextNode('\n' + text))
+  while (output.childNodes.length > 80) output.firstChild.remove()
+  output.scrollTop = output.scrollHeight
+}
+async function terminalRun(sql) {
+  if (terminalBusy || !sql.trim()) return
+  terminalBusy = true
+  const reset = $('terminal-reset')
+  const input = $('terminal-input')
+  const go = $('terminal-form').querySelector('button')
+  reset.disabled = go.disabled = true
+  const database = terminalSession ? terminalDatabase : $('db').value
+  terminalLine($('terminal-prompt').textContent + ' ' + sql)
+  try {
+    const response = await fetch('/terminal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, database, session: terminalSession }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error)
+    terminalSession = data.session || null
+    terminalDatabase = terminalSession ? database : ''
+    terminalTransaction = Boolean(data.transaction)
+    if (data.output) terminalLine(data.output)
+    if (data.truncated) terminalLine('输出已截断。')
+  } catch (error) {
+    terminalLine(error.message)
+    if (error.message.includes('会话')) {
+      terminalSession = null
+      terminalTransaction = false
+    }
+  } finally {
+    $('terminal-prompt').textContent = terminalTransaction ? 'tx>' : 'db>'
+    terminalLabel()
+    terminalBusy = false
+    go.disabled = false
+    reset.disabled = !terminalSession
+    if (!$('terminal').hidden) input.focus()
+  }
+}
+$('terminal-form').onsubmit = event => {
+  event.preventDefault()
+  if (terminalBusy) return
+  const input = $('terminal-input')
+  const sql = input.value
+  input.value = ''
+  terminalRun(sql)
+}
+$('terminal-input').onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    $('terminal-form').requestSubmit()
+  }
+}
+$('terminal-reset').onclick = () => terminalRun('.quit')
