@@ -1,4 +1,4 @@
-use crate::storage::{PAGE_SIZE, Result};
+use crate::storage::{PAGE_SIZE, Result, page_checksum};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -6,7 +6,9 @@ use std::path::Path;
 
 const HEADER: usize = 11;
 const CAPACITY: usize = (PAGE_SIZE - HEADER) / 16;
-const MAGIC: &[u8; 8] = b"DBBPT002";
+const MAGIC: &[u8; 8] = b"DBBPT003";
+const ROW_MAGIC: &[u8; 8] = b"DBBPT002";
+const CHECKSUM_OFFSET: usize = PAGE_SIZE - 4;
 const LEGACY_MAGIC: &[u8; 8] = b"DBBPT001";
 
 pub type PageHits = BTreeMap<u64, BTreeMap<usize, i64>>;
@@ -68,6 +70,7 @@ pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Resu
         header[25..33].copy_from_slice(&min.to_le_bytes());
         header[33..41].copy_from_slice(&max.to_le_bytes());
     }
+    seal_page(&mut header);
     file.rewind()?;
     file.write_all(&header)?;
     file.sync_all()?;
@@ -90,6 +93,7 @@ fn write_node(file: &mut File, leaf: bool, next: u64, entries: &[(i64, u64)]) ->
         slot[..8].copy_from_slice(&key.to_le_bytes());
         slot[8..].copy_from_slice(&pointer.to_le_bytes());
     }
+    seal_page(&mut page);
     file.write_all(&page)?;
     Ok(())
 }
@@ -133,8 +137,12 @@ pub fn lookup_component(
     let mut header = [0; PAGE_SIZE];
     file.read_exact(&mut header)?;
     let legacy = &header[..8] == LEGACY_MAGIC;
-    if !legacy && &header[..8] != MAGIC {
+    let checked = &header[..8] == MAGIC;
+    if !legacy && !checked && &header[..8] != ROW_MAGIC {
         return Err("invalid index header".into());
+    }
+    if checked {
+        verify_page(&header)?;
     }
     if number(&header[8..16]) != covered_pages {
         return Ok(Lookup::Unavailable);
@@ -168,6 +176,7 @@ pub fn lookup_component(
         reads: 1,
         data_pages,
         legacy,
+        checked,
         index_only,
         pages: BTreeMap::new(),
     };
@@ -193,6 +202,7 @@ struct Search {
     reads: u64,
     data_pages: u64,
     legacy: bool,
+    checked: bool,
     index_only: bool,
     pages: PageHits,
 }
@@ -216,6 +226,9 @@ impl Search {
         let mut page = [0; PAGE_SIZE];
         self.file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
         self.file.read_exact(&mut page)?;
+        if self.checked {
+            verify_page(&page)?;
+        }
         self.reads += 1;
         let count = u16::from_le_bytes([page[1], page[2]]) as usize;
         if count == 0 || count > CAPACITY || page[0] > 1 {
@@ -278,6 +291,19 @@ impl Search {
     }
 }
 
+fn seal_page(page: &mut [u8; PAGE_SIZE]) {
+    let checksum = page_checksum(&page[..CHECKSUM_OFFSET]);
+    page[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+}
+
+fn verify_page(page: &[u8; PAGE_SIZE]) -> Result<()> {
+    let expected = u32::from_le_bytes(page[CHECKSUM_OFFSET..].try_into().unwrap());
+    if expected != page_checksum(&page[..CHECKSUM_OFFSET]) {
+        return Err("index page checksum mismatch".into());
+    }
+    Ok(())
+}
+
 fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -335,6 +361,24 @@ mod tests {
             lookup(&path, 4, &[(0, 3)], false)?,
             Lookup::ScanTable { reads: 1 }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_lookup_reports_a_corrupted_node() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("test.idx");
+        build(
+            &path,
+            20,
+            vec![(7, record_pointer(0, 2)?), (8, record_pointer(1, 2)?)],
+        )?;
+        let mut file = OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(PAGE_SIZE as u64 + 20))?;
+        file.write_all(&[255])?;
+        drop(file);
+        let result = lookup(&path, 20, &[(7, 7)], false);
+        assert!(matches!(result, Err(error) if error.to_string().contains("checksum mismatch")));
         Ok(())
     }
 }

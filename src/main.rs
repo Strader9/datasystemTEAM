@@ -8,8 +8,8 @@ mod topn;
 use sqlparser::ast::{DataType, Expr, FromTable, SetExpr, Statement};
 use sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::{
-    io::{self, BufWriter, Read, Write},
-    path::PathBuf,
+    io::{self, BufRead, BufWriter, Read, Write},
+    path::{Path, PathBuf},
 };
 use storage::{Column, Kind, Result, Store, Transaction};
 
@@ -24,11 +24,25 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
     let workbench = args.next_if(|arg| arg == "--workbench").is_some();
+    let shell = args.next_if(|arg| arg == "--shell").is_some();
+    let maintain = args.next_if(|arg| arg == "--maintain").is_some();
     let compare = args.next_if(|arg| arg == "--compare").is_some();
     let directory = args
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| "data".into());
+    if shell || maintain {
+        if args.next().is_some() || compare || workbench {
+            return Err(
+                "usage: datasystem_team [--no-index] --shell|--maintain [data-directory]".into(),
+            );
+        }
+        return if shell {
+            interactive(&directory, use_indexes)
+        } else {
+            maintenance(&directory)
+        };
+    }
     let mut sql = String::new();
     if let Some(file) = args.next() {
         sql = std::fs::read_to_string(file)?;
@@ -58,14 +72,34 @@ fn run() -> Result<()> {
         query::execute(&snapshot, query, false, None)?.print(0);
         return Ok(());
     }
-    let mut transaction = None;
+    let mut transaction: Option<Transaction> = None;
+    run_statements(
+        &directory,
+        statements,
+        use_indexes,
+        workbench,
+        &mut transaction,
+    )?;
+    if transaction.is_some() {
+        return Err("transaction ended without COMMIT or ROLLBACK; changes discarded".into());
+    }
+    Ok(())
+}
+
+fn run_statements(
+    directory: &Path,
+    statements: Vec<Statement>,
+    use_indexes: bool,
+    workbench: bool,
+    transaction: &mut Option<Transaction>,
+) -> Result<()> {
     for statement in statements {
         match statement {
             Statement::StartTransaction { modes, .. } if modes.is_empty() => {
                 if transaction.is_some() {
                     return Err("nested transactions are unsupported".into());
                 }
-                transaction = Some(Transaction::begin(&directory)?);
+                *transaction = Some(Transaction::begin(directory)?);
                 println!("BEGIN");
             }
             Statement::Commit { chain: false } => {
@@ -87,23 +121,138 @@ fn run() -> Result<()> {
                 println!("ROLLBACK");
             }
             statement => {
-                if let Some(transaction) = &transaction {
+                if let Some(transaction) = transaction.as_ref() {
                     execute(&transaction.store, statement, use_indexes, false)?;
                 } else if is_read_only(&statement) {
-                    let store = Store::open(&directory, true)?;
+                    let store = Store::open(directory, true)?;
                     execute(&store, statement, use_indexes, workbench)?;
                 } else {
-                    let transaction = Transaction::begin(&directory)?;
+                    let transaction = Transaction::begin(directory)?;
                     execute(&transaction.store, statement, use_indexes, false)?;
                     transaction.commit()?;
                 }
             }
         }
     }
+
+    Ok(())
+}
+
+fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let mut transaction: Option<Transaction> = None;
+    let mut pending = String::new();
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    println!("DataSystem SQL · {} · .help 查看命令", directory.display());
+    loop {
+        let prompt = if !pending.is_empty() {
+            "...> "
+        } else if transaction.is_some() {
+            "tx> "
+        } else {
+            "db> "
+        };
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let Some(line) = lines.next().transpose()? else {
+            break;
+        };
+        if pending.is_empty() {
+            match line.trim() {
+                ".quit" | ".exit" => break,
+                ".help" => {
+                    println!(
+                        ".tables   列出数据表\n.quit     退出终端\nSQL 以分号结束。支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
+                    );
+                    continue;
+                }
+                ".tables" => {
+                    let snapshot;
+                    let store = if let Some(tx) = &transaction {
+                        &tx.store
+                    } else {
+                        snapshot = Store::open(directory, true)?;
+                        &snapshot
+                    };
+                    for table in store.tables()? {
+                        println!("{table}");
+                    }
+                    continue;
+                }
+                "" => continue,
+                _ => {}
+            }
+        }
+        pending.push_str(&line);
+        pending.push('\n');
+        let terminated = Tokenizer::new(&GenericDialect {}, &pending)
+            .tokenize()
+            .map(|tokens| {
+                matches!(
+                    tokens
+                        .iter()
+                        .rfind(|token| !matches!(token, Token::Whitespace(_))),
+                    Some(Token::SemiColon)
+                )
+            })
+            .unwrap_or_else(|_| line.trim_end().ends_with(';'));
+        if !terminated {
+            continue;
+        }
+        let result = Parser::parse_sql(&GenericDialect {}, &pending)
+            .map_err(Into::into)
+            .and_then(|statements| {
+                run_statements(directory, statements, use_indexes, false, &mut transaction)
+            });
+        pending.clear();
+        if let Err(error) = result {
+            if transaction.take().is_some() {
+                eprintln!("transaction rolled back: {error}");
+            } else {
+                eprintln!("error: {error}");
+            }
+        }
+    }
     if transaction.is_some() {
-        return Err("transaction ended without COMMIT or ROLLBACK; changes discarded".into());
+        println!("ROLLBACK (exit)");
     }
     Ok(())
+}
+
+fn maintenance(directory: &Path) -> Result<()> {
+    let threshold = std::env::var("DATASYSTEM_MAINTENANCE_SEGMENTS")
+        .map_or(Ok(64), |value| value.parse::<usize>())?;
+    let interval = std::env::var("DATASYSTEM_MAINTENANCE_SECONDS")
+        .map_or(Ok(30), |value| value.parse::<u64>())?;
+    if threshold == 0 || interval == 0 {
+        return Err("maintenance settings must be positive".into());
+    }
+    println!(
+        "Maintenance · {} · every {interval}s · threshold {threshold}",
+        directory.display()
+    );
+    loop {
+        let snapshot = Store::open(directory, true)?;
+        let mut candidates = Vec::new();
+        for table in snapshot.tables()? {
+            if snapshot.needs_compaction(&table, threshold)? {
+                candidates.push(table);
+            }
+        }
+        drop(snapshot);
+        for table in candidates {
+            let transaction = Transaction::begin(directory)?;
+            if transaction.store.needs_compaction(&table, threshold)? {
+                let (rows, before, after) = transaction.store.compact(&table)?;
+                transaction.commit()?;
+                println!(
+                    "OPTIMIZE {table}: live_rows={rows} pages_before={before} pages_after={after}"
+                );
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
 }
 
 fn is_read_only(statement: &Statement) -> bool {

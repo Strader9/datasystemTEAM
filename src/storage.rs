@@ -8,6 +8,14 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub type Row = Vec<Value>;
 pub type IndexRanges = BTreeMap<usize, Vec<(i64, i64)>>;
 pub const PAGE_SIZE: usize = 4096;
+const PAGE_DATA_END: usize = PAGE_SIZE - 4;
+const CHECKSUM_FLAG: u16 = 1 << 15;
+
+pub(crate) fn page_checksum(data: &[u8]) -> u32 {
+    data.iter().fold(0x811c9dc5, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+    })
+}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Value {
@@ -96,11 +104,16 @@ impl Transaction {
         pointer.as_file().sync_all()?;
         // Keep the new generation before publishing it. A process exit
         // before the rename leaves the previous pointer intact.
-        let _published = self.staged.keep();
+        let published = self.staged.keep();
+        sync_directory(&published)?;
+        sync_directory(&self.base)?;
+        failpoint("before_publish");
         let publication = open_lock(&self.base.join("publication.lock"))?;
         publication.lock()?;
         let previous = current_generation(&self.base)?;
         pointer.persist(self.base.join("current-generation"))?;
+        sync_directory(&self.base)?;
+        failpoint("after_publish");
         drop(publication);
         if previous.parent() == Some(self.base.as_path())
             && previous
@@ -112,6 +125,22 @@ impl Transaction {
         }
         Ok(())
     }
+}
+
+fn failpoint(name: &str) {
+    if std::env::var("DATASYSTEM_TEST_FAILPOINT").as_deref() == Ok(name) {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn generation_name(name: &str) -> bool {
@@ -145,7 +174,11 @@ fn link_database(source: &Path, destination: &Path) -> Result<()> {
         {
             let destination = destination.join(name);
             if fs::hard_link(entry.path(), &destination).is_err() {
-                fs::copy(entry.path(), destination)?;
+                fs::copy(entry.path(), &destination)?;
+                OpenOptions::new()
+                    .write(true)
+                    .open(destination)?
+                    .sync_all()?;
             }
         }
     }
@@ -202,6 +235,35 @@ impl Store {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         self.root.join(format!("{name}.{extension}"))
+    }
+
+    pub fn tables(&self) -> Result<Vec<String>> {
+        let mut tables = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(raw) = name.to_str().and_then(|name| name.strip_suffix(".schema")) {
+                let (pairs, rest) = raw.as_bytes().as_chunks::<2>();
+                if !rest.is_empty() {
+                    continue;
+                }
+                let decoded: Option<Vec<_>> = pairs
+                    .iter()
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+                    .collect();
+                if let Some(bytes) = decoded
+                    && let Ok(name) = String::from_utf8(bytes)
+                {
+                    tables.push(name);
+                }
+            }
+        }
+        tables.sort_unstable();
+        Ok(tables)
+    }
+
+    pub fn needs_compaction(&self, table: &str, threshold: usize) -> Result<bool> {
+        Ok(self.append_segments(table)?.len() + self.deletion_files(table)?.len() >= threshold)
     }
 
     pub fn create(&self, table: &str, columns: &[Column]) -> Result<()> {
@@ -697,8 +759,17 @@ fn read_page(
     let mut page = [0; PAGE_SIZE];
     file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
     file.read_exact(&mut page)?;
-    let end = u16::from_le_bytes([page[0], page[1]]) as usize;
-    if !(2..=PAGE_SIZE).contains(&end) {
+    let header = u16::from_le_bytes([page[0], page[1]]);
+    let checked = header & CHECKSUM_FLAG != 0;
+    let end = (header & !CHECKSUM_FLAG) as usize;
+    let capacity = if checked { PAGE_DATA_END } else { PAGE_SIZE };
+    if checked {
+        let stored = u32::from_le_bytes(page[PAGE_DATA_END..].try_into().unwrap());
+        if stored != page_checksum(&page[..PAGE_DATA_END]) {
+            return Err(format!("data page {logical_id} checksum mismatch").into());
+        }
+    }
+    if !(2..=capacity).contains(&end) {
         return Err("invalid page header".into());
     }
     let mut rows = Vec::new();
@@ -774,7 +845,7 @@ impl<W: Write> PagePacker<W> {
         if bytes.len() + 4 > PAGE_SIZE {
             return Err("row exceeds page capacity".into());
         }
-        if self.end + 2 + bytes.len() > PAGE_SIZE {
+        if self.end + 2 + bytes.len() > PAGE_DATA_END && self.end > 2 {
             self.flush_page()?;
         }
         self.page[self.end..self.end + 2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
@@ -784,7 +855,13 @@ impl<W: Write> PagePacker<W> {
     }
 
     fn flush_page(&mut self) -> Result<()> {
-        self.page[..2].copy_from_slice(&(self.end as u16).to_le_bytes());
+        let checked = self.end <= PAGE_DATA_END;
+        let header = self.end as u16 | if checked { CHECKSUM_FLAG } else { 0 };
+        self.page[..2].copy_from_slice(&header.to_le_bytes());
+        if checked {
+            let checksum = page_checksum(&self.page[..PAGE_DATA_END]);
+            self.page[PAGE_DATA_END..].copy_from_slice(&checksum.to_le_bytes());
+        }
         self.writer.write_all(&self.page)?;
         self.page.fill(0);
         self.end = 2;

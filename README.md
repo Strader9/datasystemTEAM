@@ -90,7 +90,7 @@ OPTIMIZE TABLE orders;
 
 写者在独立目录准备新版本，提交时原子切换版本指针。读者持有同一版本的表、目录和索引，写入期间可继续读取。已验证强制结束进程后，重启仍能读取已提交版本。物理断电耐久、逐页日志恢复和多写者同时提交尚未实现。
 
-`OPTIMIZE TABLE` 会报告存活行数、压缩前后数据页数和回收页数。实测从 10,000 行中删除 9,000 行后，数据页从 **71 页压到 8 页**，查询结果保持一致。压缩由用户触发，旧快照引用的文件会随最后一个引用释放。旧格式迁移前保留在根目录的源文件独立于已发布版本。
+`OPTIMIZE TABLE` 会报告存活行数、压缩前后数据页数和回收页数。实测从 10,000 行中删除 9,000 行后，数据页从 **71 页压到 8 页**，查询结果保持一致。可手动压缩，也可启动维护进程按阈值触发。旧快照引用的文件会随最后一个引用释放。旧格式迁移前保留在根目录的源文件独立于已发布版本。
 
 ## 大查询配置
 
@@ -108,3 +108,21 @@ OPTIMIZE TABLE orders;
 - [磁盘存储与事务](src/storage.rs) 和 [B+ 树索引](src/index.rs)
 - [分区连接](src/join.rs)、[落盘聚合](src/aggregate.rs) 和 [Top N](src/topn.rs)
 - [浏览器工作台](gui/) 和 [运行示例](demo.sql)
+
+## 交互终端与后台维护
+
+双击 [launch-terminal.cmd](launch-terminal.cmd) 可进入项目默认数据目录的终端。也可以指定数据库目录。
+
+```powershell
+.\launch-terminal.cmd data
+```
+
+SQL 以分号结束，可以分多行输入。输入 `.tables` 查看数据表，`.help` 查看帮助，`.quit` 退出。事务可以跨多次输入。事务内执行失败或退出终端时，未提交修改会回滚。
+
+如需自动收拢数据段和删除标记，在另一个终端启动维护进程。默认每 30 秒检查一次，单表的数据段与删除标记文件合计达到 64 个时执行压缩。可以用 `DATASYSTEM_MAINTENANCE_SECONDS` 和 `DATASYSTEM_MAINTENANCE_SEGMENTS` 调整。按 Ctrl+C 停止维护。
+
+```powershell
+.\target\release\datasystem_team.exe --maintain data
+```
+
+新写出的索引页和可容纳校验尾部的数据页带校验和，读取时检测损坏。旧页仍可读取。设置 `DATASYSTEM_TEST_FAILPOINT` 为 `before_publish` 或 `after_publish` 会在相应提交点强制退出，供独立测试数据库验证恢复边界。当前验证覆盖进程退出，尚未验证物理断电。
