@@ -127,3 +127,12 @@ cargo build --release --locked
 ```
 
 点击“开始演示”会在独立临时目录创建 10,000 行数据和索引，显示示例查询结果，并自动生成执行计划对照。也可以选择已有数据库目录。在编辑器中每次运行一条 SQL，按 Ctrl+Enter 可执行。结果表最多预览前 500 行。对 SELECT 点击“对照执行计划”，会并排显示自动索引和强制全表扫描的统计。
+
+## Nexus 风格工作台
+
+```powershell
+cargo build --release --locked
+.\launch-nexus.cmd
+```
+
+启动器会查找 Node.js，并在浏览器打开本机工作台。点击“运行示例”查看查询结果与读页对照，也可以输入自己的数据库目录和 SQL。窗口中的结果表最多展示前 500 行。关闭启动器窗口或按 Ctrl+C 可停止本地服务。原生工作台仍可通过 `launch-workbench.cmd` 打开。
