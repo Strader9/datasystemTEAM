@@ -116,3 +116,14 @@ GROUP BY id;
 ```
 
 `Index Only Scan` 显示 `data_pages=0` 和 `decoded_rows=0`。当前在含索引条件的单表查询中选择该路径，仍按页数判断是否改走顺序扫描。旧的页级索引重建后可使用覆盖扫描。
+
+## Windows SQL 工作台
+
+需要 PowerShell 7。先构建引擎，再启动工作台。
+
+```powershell
+cargo build --release --locked
+pwsh -STA -File .\workbench.ps1
+```
+
+点击“加载演示数据”会在独立临时目录创建 10,000 行数据和索引，并显示示例查询结果。也可以选择已有数据库目录。在编辑器中每次运行一条 SQL，按 Ctrl+Enter 可执行。结果表最多预览前 500 行。对 SELECT 点击“对照执行计划”，会并排显示自动索引和强制全表扫描的统计。

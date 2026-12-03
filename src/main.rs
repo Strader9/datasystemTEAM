@@ -23,6 +23,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
+    let workbench = args.next_if(|arg| arg == "--workbench").is_some();
     let directory = args
         .next()
         .map(PathBuf::from)
@@ -34,10 +35,15 @@ fn run() -> Result<()> {
         io::stdin().read_to_string(&mut sql)?;
     }
     if args.next().is_some() {
-        return Err("usage: datasystem_team [--no-index] [data-directory] [sql-file]".into());
+        return Err(
+            "usage: datasystem_team [--no-index] [--workbench] [data-directory] [sql-file]".into(),
+        );
     }
 
     let statements = Parser::parse_sql(&GenericDialect {}, &sql)?;
+    if workbench && statements.len() != 1 {
+        return Err("the workbench executes one SQL statement at a time".into());
+    }
     let store = Store::open(&directory)?;
     for statement in statements {
         match statement {
@@ -177,6 +183,9 @@ fn run() -> Result<()> {
                     Some(&mut |output| {
                         match output {
                             query::QueryOutput::Headings(headings) => {
+                                if workbench {
+                                    writeln!(stdout, "RESULT_TABLE")?;
+                                }
                                 writeln!(stdout, "{}", headings.join("\t"))?;
                             }
                             query::QueryOutput::Row(row) => {
