@@ -7,7 +7,7 @@ const node = (tag, text, className) => {
   return element
 }
 
-const views = { query: '查询工作台', results: '查询结果', plans: '执行计划' }
+const views = { query: '查询工作台', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端' }
 let lastPlans
 function show(view) {
   if (!Object.hasOwn(views, view)) return
@@ -22,6 +22,10 @@ function show(view) {
     { duration: 280, easing: 'cubic-bezier(.22,1,.36,1)' }
   )
   if (view === 'plans' && lastPlans) compare(...lastPlans)
+  if (view === 'terminal') {
+    terminalLabel()
+    $('terminal-input').focus()
+  }
 }
 document.querySelectorAll('[data-view]').forEach(item => {
   item.onclick = () => show(item.dataset.view)
@@ -91,6 +95,11 @@ function compare(auto, full) {
 let busy = false
 async function submit(kind) {
   if (busy) return
+  if (kind === 'run' && terminalTransaction) {
+    show('terminal')
+    terminalLine('请在终端中提交或回滚当前事务，再从编辑器执行 SQL。')
+    return
+  }
   busy = true
   const status = $('status')
   const buttons = ['demo', 'run', 'compare'].map($)
