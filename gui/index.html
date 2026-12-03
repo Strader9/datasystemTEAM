@@ -5,20 +5,23 @@
 <title>DataSystem · 查询工作台</title>
 <link rel="stylesheet" href="/style.css">
 <aside class="rail">
-  <div class="brand"><span class="logo">D</span><div>DataSystem<small>SQL WORKBENCH</small></div></div>
+  <div class="brand"><span class="logo" aria-hidden="true">✦</span><div>DataSystem<small>SQL WORKBENCH</small></div></div>
   <nav aria-label="工作台导航">
-    <a href="#query">查询编辑器</a><a href="#results">查询结果</a><a href="#plans">执行计划</a>
+        <button data-view="query" aria-controls="query" aria-current="page"><span aria-hidden="true">›_</span>查询编辑器</button>
+    <button data-view="results" aria-controls="results"><span aria-hidden="true">▤</span>查询结果 <b id="navCount"></b></button>
+    <button data-view="plans" aria-controls="plans"><span aria-hidden="true">◫</span>执行计划</button>
   </nav>
 </aside>
 <main>
-  <header><div><h1>查询工作台</h1><p>运行 SQL，查看索引如何减少磁盘读取。</p></div><button class="primary" id="demo">运行示例</button></header>
+  <header><div><h1 id="viewTitle">查询工作台</h1><p>运行 SQL，查看索引如何减少磁盘读取。</p></div><button class="primary" id="demo">运行示例</button></header>
   <section class="panel" id="query">
     <div class="bar"><div><h2>SQL 编辑器</h2><label>数据库目录 <input id="db" placeholder="默认使用项目的 data 目录"></label></div><div class="actions"><button id="compare">对比执行计划</button><button class="primary" id="run">运行 SQL <kbd>Ctrl ↵</kbd></button></div></div>
     <textarea id="sql" aria-label="SQL 编辑器" spellcheck="false">SELECT id FROM samples WHERE id IN (3, 5001, 9000);</textarea>
-    <div class="status" id="status" role="status">首次使用可点「运行示例」，自动准备数据和索引。</div>
+
   </section>
-  <section class="panel results" id="results"><div class="bar"><h2>查询结果</h2><span id="rowcount"></span></div><div class="scroll" id="table"><p class="empty">运行查询后在此查看记录。</p></div></section>
-  <section class="panel" id="plans"><div class="bar"><h2>执行计划对照</h2></div><div id="comparison"><p class="empty">对 SELECT 查询点击「对比执行计划」，查看数据页、索引页和解码行数。</p></div></section>
+  <section class="panel results" id="results" hidden><div class="bar"><h2>查询结果</h2><div class="actions"><span id="rowcount"></span><button data-view="query">返回编辑器</button></div></div><div class="scroll" id="table"><p class="empty">运行查询后在此查看记录。</p></div></section>
+  <section class="panel" id="plans" hidden><div class="bar"><h2>执行计划对照</h2><button data-view="query">返回编辑器</button></div><div id="comparison"><p class="empty">对 SELECT 查询点击「对比执行计划」，查看数据页、索引页和解码行数。</p></div></section>
+  <div class="status" id="status" role="status">首次使用可点「运行示例」，自动准备数据和索引。</div>
 </main>
 <script type="module" src="/app.js"></script>
 </html>

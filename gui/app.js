@@ -7,8 +7,29 @@ const node = (tag, text, className) => {
   return element
 }
 
+const views = { query: '查询工作台', results: '查询结果', plans: '执行计划' }
+let lastPlans
+function show(view) {
+  if (!Object.hasOwn(views, view)) return
+  for (const name of Object.keys(views)) $(name).hidden = name !== view
+  for (const item of document.querySelectorAll('nav [data-view]')) {
+    if (item.dataset.view === view) item.setAttribute('aria-current', 'page')
+    else item.removeAttribute('aria-current')
+  }
+  $('viewTitle').textContent = views[view]
+  if (motion) $(view).animate(
+    [{ opacity: .35, transform: 'translateY(12px)' }, { opacity: 1, transform: 'translateY(0)' }],
+    { duration: 280, easing: 'cubic-bezier(.22,1,.36,1)' }
+  )
+  if (view === 'plans' && lastPlans) compare(...lastPlans)
+}
+document.querySelectorAll('[data-view]').forEach(item => {
+  item.onclick = () => show(item.dataset.view)
+})
+
 function result(data) {
   const host = $('table')
+  $('navCount').textContent = data.columns ? data.total : ''
   $('rowcount').textContent = data.columns
     ? (data.total > data.rows.length ? '显示前 ' + data.rows.length + ' 行 / 共 ' + data.total + ' 行' : data.total + ' 行')
     : ''
@@ -56,7 +77,10 @@ function compare(auto, full) {
     const track = node('div', undefined, 'track')
     const fill = node('div', undefined, 'fill')
     track.append(fill)
-    card.append(metrics, track, node('pre', text))
+    const details = node('details')
+    details.open = true
+    details.append(node('summary', '算子树'), node('pre', text))
+    card.append(metrics, track, details)
     pair.append(card)
     const width = 100 * (totals[index][0] + totals[index][1]) / max + '%'
     if (motion) requestAnimationFrame(() => requestAnimationFrame(() => { fill.style.width = width }))
@@ -69,7 +93,7 @@ async function submit(kind) {
   if (busy) return
   busy = true
   const status = $('status')
-  const buttons = [...document.querySelectorAll('button')]
+  const buttons = ['demo', 'run', 'compare'].map($)
   buttons.forEach(button => button.disabled = true)
   status.dataset.busy = 'true'
   status.dataset.error = 'false'
@@ -84,9 +108,9 @@ async function submit(kind) {
     if (data.sql) $('sql').value = data.sql
     if (data.database) $('db').value = data.database
     if (data.result) result(data.result)
-    if (data.auto) compare(data.auto, data.full)
+    if (data.auto) lastPlans = [data.auto, data.full]
     status.textContent = kind === 'demo' ? '示例完成 · 结果与计划已生成' : '执行完成'
-    $(kind === 'compare' ? 'plans' : 'results').scrollIntoView({ block: 'nearest' })
+    show(kind === 'compare' ? 'plans' : 'results')
   } catch (error) {
     status.dataset.error = 'true'
     status.textContent = error.message
