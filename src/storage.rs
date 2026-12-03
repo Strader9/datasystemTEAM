@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -130,6 +130,7 @@ fn link_database(source: &Path, destination: &Path) -> Result<()> {
         if entry.file_type()?.is_file()
             && (matches!(extension, "schema" | "rows" | "indexes-dirty")
                 || segment_start(extension).is_some()
+                || deletion_segment(extension)
                 || extension.starts_with("idx-") && !extension.ends_with("-building"))
         {
             let destination = destination.join(name);
@@ -239,27 +240,43 @@ impl Store {
         Ok(())
     }
 
-    pub fn replace_rows(&self, table: &str, rows: &[Row]) -> Result<()> {
-        let schema = self.schema(table)?;
-        let pages = encode_pages(rows, &schema)?;
-        let indexes = self.indexed_columns(table, &schema)?;
-        let staged = self.path(table, "rows-building");
-        let mut file = File::create(&staged)?;
-        file.write_all(&pages)?;
-        file.sync_all()?;
-        drop(file);
-
-        // A rewrite can leave the page count unchanged while moving records.
-        // Persist the marker before replacing data so old indexes stay disabled.
-        if !indexes.is_empty() {
-            File::create(self.path(table, "indexes-dirty"))?.sync_all()?;
+    pub fn apply_changes(&self, table: &str, deleted: &[u64], replacement: &[Row]) -> Result<()> {
+        self.insert(table, replacement)?;
+        let prefix = self.path(table, "deleted-");
+        let prefix = prefix.file_name().unwrap();
+        let mut file = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempfile_in(&self.root)?;
+        for pointer in deleted {
+            file.write_all(&pointer.to_le_bytes())?;
         }
-        fs::rename(staged, self.path(table, "rows"))?;
-        for (_, segment) in self.append_segments(table)? {
-            fs::remove_file(segment)?;
-        }
-        self.refresh_indexes(table, &indexes);
+        file.as_file().sync_all()?;
+        file.keep()?;
         Ok(())
+    }
+
+    fn deleted_records(&self, table: &str) -> Result<HashSet<u64>> {
+        let prefix = self.path(table, "deleted-");
+        let prefix = prefix.file_name().unwrap().to_string_lossy();
+        let mut deleted = HashSet::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix(prefix.as_ref())
+                    .is_some_and(valid_suffix)
+            {
+                let data = fs::read(entry.path())?;
+                let (records, rest) = data.as_chunks::<8>();
+                if !rest.is_empty() {
+                    return Err("incomplete deletion segment".into());
+                }
+                deleted.extend(records.iter().copied().map(u64::from_le_bytes));
+            }
+        }
+        Ok(deleted)
     }
 
     fn indexed_columns(&self, table: &str, schema: &[Column]) -> Result<Vec<usize>> {
@@ -270,12 +287,6 @@ impl Store {
             }
         }
         Ok(indexes)
-    }
-
-    fn refresh_indexes(&self, table: &str, indexes: &[usize]) {
-        if let Err(error) = self.rebuild_indexes(table, indexes) {
-            eprintln!("warning: data written to {table}; index refresh failed: {error}");
-        }
     }
 
     fn rebuild_indexes(&self, table: &str, indexes: &[usize]) -> Result<()> {
@@ -438,6 +449,7 @@ impl Store {
             segments: Vec::new(),
             count: 0,
             open: None,
+            deleted: self.deleted_records(table)?,
         };
         let base = self.path(table, "rows");
         if base.try_exists()? {
@@ -449,7 +461,8 @@ impl Store {
         Ok(file)
     }
 
-    pub fn scan(&self, table: &str, ranges: IndexRanges) -> Result<Scan> {
+    #[cfg(test)]
+    fn scan(&self, table: &str, ranges: IndexRanges) -> Result<Scan> {
         let mut rows = Vec::new();
         self.visit(table, ranges, None, &mut |row| {
             rows.push(row);
@@ -468,6 +481,16 @@ impl Store {
         ranges: IndexRanges,
         covered: Option<(usize, usize)>,
         emit: &mut dyn FnMut(Row) -> Result<()>,
+    ) -> Result<ScanStats> {
+        self.visit_records(table, ranges, covered, &mut |_, row| emit(row))
+    }
+
+    pub fn visit_records(
+        &self,
+        table: &str,
+        ranges: IndexRanges,
+        covered: Option<(usize, usize)>,
+        emit: &mut dyn FnMut(u64, Row) -> Result<()>,
     ) -> Result<ScanStats> {
         let mut scan = ScanStats::default();
         let mut file = self.table_file(table)?;
@@ -498,21 +521,25 @@ impl Store {
                     if index_only {
                         let (column, width) = coverage.expect("covering column requested");
                         scan.index_only = true;
-                        for offsets in pages.into_values() {
-                            for key in offsets.into_values() {
+                        for (id, offsets) in pages {
+                            for (offset, key) in offsets {
+                                let pointer = crate::index::record_pointer(id, offset)?;
+                                if file.deleted.contains(&pointer) {
+                                    continue;
+                                }
                                 let mut row = vec![Value::Null; width];
                                 row[column] = Value::Int(key);
                                 scan.rows += 1;
-                                emit(row)?;
+                                emit(pointer, row)?;
                             }
                         }
                         return Ok(scan);
                     }
                     for (id, offsets) in pages {
                         let selected = (!offsets.is_empty()).then_some(&offsets);
-                        for (_, row) in file.read(id, selected)? {
+                        for (offset, row) in file.read(id, selected)? {
                             scan.rows += 1;
-                            emit(row)?;
+                            emit(crate::index::record_pointer(id, offset)?, row)?;
                         }
                         scan.data_pages += 1;
                     }
@@ -521,9 +548,9 @@ impl Store {
             }
         }
         for id in 0..count {
-            for (_, row) in file.read(id, None)? {
+            for (offset, row) in file.read(id, None)? {
                 scan.rows += 1;
-                emit(row)?;
+                emit(crate::index::record_pointer(id, offset)?, row)?;
             }
             scan.data_pages += 1;
         }
@@ -531,8 +558,8 @@ impl Store {
     }
 }
 
-#[derive(Default)]
-pub struct Scan {
+#[cfg(test)]
+struct Scan {
     pub rows: Vec<Row>,
 }
 
@@ -556,10 +583,19 @@ fn segment_start(extension: &str) -> Option<u64> {
     parse_segment_number(extension.strip_prefix("rows-")?)
 }
 
+fn valid_suffix(suffix: &str) -> bool {
+    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn deletion_segment(extension: &str) -> bool {
+    extension.strip_prefix("deleted-").is_some_and(valid_suffix)
+}
+
 struct TableFile {
     segments: Vec<(u64, PathBuf)>,
     count: u64,
     open: Option<(usize, File)>,
+    deleted: HashSet<u64>,
 }
 
 impl TableFile {
@@ -592,14 +628,22 @@ impl TableFile {
         {
             self.open = Some((slot, File::open(path)?));
         }
-        read_page(&mut self.open.as_mut().unwrap().1, id - start, offsets)
+        read_page(
+            &mut self.open.as_mut().unwrap().1,
+            id - start,
+            id,
+            offsets,
+            &self.deleted,
+        )
     }
 }
 
 fn read_page(
     file: &mut File,
     id: u64,
+    logical_id: u64,
     selected: Option<&BTreeMap<usize, i64>>,
+    deleted: &HashSet<u64>,
 ) -> Result<Vec<(usize, Row)>> {
     let mut page = [0; PAGE_SIZE];
     file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
@@ -612,14 +656,18 @@ fn read_page(
     if let Some(offsets) = selected {
         for &offset in offsets.keys() {
             let range = record_range(&page[..end], offset)?;
-            rows.push((offset, serde_json::from_slice(&page[range])?));
+            if !deleted.contains(&crate::index::record_pointer(logical_id, offset)?) {
+                rows.push((offset, serde_json::from_slice(&page[range])?));
+            }
         }
     } else {
         let mut offset = 2;
         while offset < end {
             let range = record_range(&page[..end], offset)?;
             let next = range.end;
-            rows.push((offset, serde_json::from_slice(&page[range])?));
+            if !deleted.contains(&crate::index::record_pointer(logical_id, offset)?) {
+                rows.push((offset, serde_json::from_slice(&page[range])?));
+            }
             offset = next;
         }
     }
@@ -711,7 +759,7 @@ mod tests {
             let writer = Store::open(path, false)?;
             writer.insert("t", &rows(&[99]))?;
             assert_eq!(writer.scan("t", ranges())?.rows, rows(&[0, 99]));
-            writer.replace_rows("t", &rows(&[99, 100]))?;
+            writer.apply_changes("t", &[crate::index::record_pointer(0, 2)?], &rows(&[100]))?;
         }
         let mut result = Vec::new();
         let stats = first.visit("t", ranges(), None, &mut |row| {
@@ -725,8 +773,8 @@ mod tests {
             rows(&(0..12).collect::<Vec<_>>())
         );
         assert_eq!(
-            Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
-            rows(&[99, 100])
+            Store::open(path, true)?.scan("t", ranges())?.rows,
+            rows(&[99])
         );
         Ok(())
     }

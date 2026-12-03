@@ -184,7 +184,13 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
             if from.is_some() || returning.is_some() || or.is_some() {
                 return Err("only single-table UPDATE is supported".into());
             }
-            let affected = query::modify(store, &table, selection.as_ref(), Some(&assignments))?;
+            let affected = query::modify(
+                store,
+                &table,
+                selection.as_ref(),
+                Some(&assignments),
+                use_indexes,
+            )?;
             println!("UPDATE {affected}");
         }
         Statement::Delete(delete) => {
@@ -202,7 +208,8 @@ fn execute(store: &Store, statement: Statement, use_indexes: bool, workbench: bo
             {
                 return Err("only single-table DELETE is supported".into());
             }
-            let affected = query::modify(store, table, delete.selection.as_ref(), None)?;
+            let affected =
+                query::modify(store, table, delete.selection.as_ref(), None, use_indexes)?;
             println!("DELETE {affected}");
         }
         Statement::CreateIndex(index) => {

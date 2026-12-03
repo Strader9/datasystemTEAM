@@ -322,6 +322,7 @@ pub fn modify(
     source: &TableWithJoins,
     selection: Option<&Expr>,
     assignments: Option<&[Assignment]>,
+    use_indexes: bool,
 ) -> Result<usize> {
     if !source.joins.is_empty() {
         return Err("modifications support a single table".into());
@@ -335,20 +336,21 @@ pub fn modify(
         .map(|assignments| bind_assignments(assignments, &fields))
         .transpose()?;
 
-    let rows = store.scan(&table, BTreeMap::new())?.rows;
-    let mut replacement = Vec::with_capacity(rows.len());
-    let mut affected = 0;
-    for mut row in rows {
-        let selected = filter
-            .as_ref()
-            .map_or(Ok(true), |filter| filter.matches(&row))?;
-        if !selected {
-            replacement.push(row);
-            continue;
+    let mut replacement = Vec::new();
+    let mut deleted = Vec::new();
+    let mut ranges = BTreeMap::new();
+    if use_indexes && let Some(filter) = &filter {
+        filter.ranges(&mut ranges);
+    }
+    store.visit_records(&table, ranges, None, &mut |pointer, mut row| {
+        if let Some(filter) = &filter
+            && !filter.matches(&row)?
+        {
+            return Ok(());
         }
-        affected += 1;
+        deleted.push(pointer);
         if let Some(updates) = &updates {
-            // Every assignment reads the original row, including column swaps.
+            // Each assignment reads the original row, including column swaps.
             let values: Vec<_> = updates
                 .iter()
                 .map(|(_, value)| value.get(&row).clone())
@@ -358,11 +360,12 @@ pub fn modify(
             }
             replacement.push(row);
         }
+        Ok(())
+    })?;
+    if !deleted.is_empty() {
+        store.apply_changes(&table, &deleted, &replacement)?;
     }
-    if affected > 0 {
-        store.replace_rows(&table, &replacement)?;
-    }
-    Ok(affected)
+    Ok(deleted.len())
 }
 
 fn bind_assignments(assignments: &[Assignment], fields: &[Field]) -> Result<Vec<(usize, Scalar)>> {

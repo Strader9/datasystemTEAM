@@ -75,6 +75,12 @@ try {
     }
     $indexed
     $modifiedPlan
+    $moved = 'SELECT id, amount FROM orders WHERE id = 5004 AND amount = 100;'
+    if ((Invoke-Query $moved)[-1] -ne "5004`t100") { throw 'Updated index key is missing.' }
+    $old = 'SELECT COUNT(*) FROM orders WHERE id = 5001;'
+    if ((Invoke-Query $old)[-1] -ne '2') { throw 'Covered scan returned a removed key version.' }
+    Invoke-Query 'BEGIN; DELETE FROM orders WHERE id = 5004; ROLLBACK;'
+    if ((Invoke-Query $moved)[-1] -ne "5004`t100") { throw 'Rollback lost the updated record.' }
     "Demo database directory: $database"
 } finally {
     Pop-Location
