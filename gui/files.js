@@ -1,3 +1,4 @@
+import {request as localRequest} from './transport.js'
 const $ = id => document.getElementById(id)
 const limit = 32 * 1024 * 1024
 
@@ -12,7 +13,7 @@ export function setupFiles({show, clearDiscovery, drawTargets, hasTransaction}) 
   }
   async function request(action, params = {}) {
     const query = new URLSearchParams({action, ext:current.name.split('.').pop().toLowerCase(), ...params})
-    const response = await fetch('/file?' + query, {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:current})
+    const response = await localRequest('/file?' + query, {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:current})
     const data = await response.json()
     if (!response.ok) throw Error(data.error)
     return data

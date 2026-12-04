@@ -61,13 +61,20 @@ pub struct Transaction {
 impl Transaction {
     pub fn begin(base: &Path) -> Result<Self> {
         fs::create_dir_all(base)?;
+        #[cfg(not(target_os = "wasi"))]
         let base = fs::canonicalize(base)?;
+        #[cfg(target_os = "wasi")]
+        let base = base.to_path_buf();
         let writer = Store::open(&base, false)?;
         let publication = open_lock(&base.join("publication.lock"))?;
+        #[cfg(not(target_os = "wasi"))]
         publication.lock()?;
         // Readers hold this shared lock until their snapshot is dropped.
         // Publication is locked here, so no reader can start during cleanup.
         let snapshots = open_lock(&base.join("snapshots.lock"))?;
+        #[cfg(target_os = "wasi")]
+        let reclaim_snapshots = false;
+        #[cfg(not(target_os = "wasi"))]
         let reclaim_snapshots = match snapshots.try_lock() {
             Ok(()) => true,
             Err(std::fs::TryLockError::WouldBlock) => false,
@@ -125,6 +132,7 @@ impl Transaction {
         sync_directory(&self.base)?;
         failpoint("before_publish");
         let publication = open_lock(&self.base.join("publication.lock"))?;
+        #[cfg(not(target_os = "wasi"))]
         publication.lock()?;
         let previous = current_generation(&self.base)?;
         pointer.persist(self.base.join("current-generation"))?;
@@ -220,6 +228,7 @@ impl Store {
         };
         let lock = open_lock(&path.join(lock_name))?;
         if !read_only {
+            #[cfg(not(target_os = "wasi"))]
             lock.lock()
                 .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
             return Ok(Self {
@@ -229,8 +238,10 @@ impl Store {
             });
         }
 
+        #[cfg(not(target_os = "wasi"))]
         lock.lock_shared()?;
         let snapshot_lock = open_lock(&path.join("snapshots.lock"))?;
+        #[cfg(not(target_os = "wasi"))]
         snapshot_lock.lock_shared()?;
         let snapshot = tempfile::Builder::new()
             .prefix(".snapshot-")

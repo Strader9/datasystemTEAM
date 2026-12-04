@@ -2,6 +2,8 @@
 
 用 Rust 实现的磁盘型关系数据库原型，带浏览器 SQL 工作台。可运行 SQL、比较索引与全表扫描，并通过执行计划查看实际读页和解码行数。SQL 词法与语法分析由 [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) 提供，表目录、磁盘存储、查询算子、索引和事务由本项目实现。
 
+第一次使用？跟着[浏览器本地版使用指南](docs/browser-guide.md)导入五条运单，体验条件发现、事务、执行计划和离线查询。
+
 ## 快速开始
 
 需要 Rust 和 Cargo。Windows 上启动浏览器工作台还需要 Node.js。启动器会在 PATH、常见安装位置和 Codex 本机运行环境中查找 Node.js。
@@ -164,3 +166,20 @@ SQL 以分号结束，可以分多行输入。输入 `.tables` 查看数据表�
 ```
 
 新写出的索引页和可容纳校验尾部的数据页带校验和，读取时检测损坏。旧页仍可读取。设置 `DATASYSTEM_TEST_FAILPOINT` 为 `before_publish` 或 `after_publish` 会在相应提交点强制退出，供独立测试数据库验证恢复边界。当前验证覆盖进程退出，尚未验证物理断电。
+
+## 浏览器本地版与 Cloudflare Pages
+
+浏览器版将同一套 Rust 引擎编译到 WebAssembly，由 Web Worker 执行。查询、条件发现和导入文件都在访问者设备上处理。IndexedDB 按库名保存已提交的数据和索引。两个标签页发生写冲突时，过期写入会报错，可重新执行。关闭页面会丢弃未提交事务。清除站点数据会移除这些数据库，隐私窗口中数据也可能只在当前会话有效。
+
+构建静态站点需要 Rust、Cargo 和 Node.js。在项目根目录执行：
+
+```sh
+rustup target add wasm32-wasip1
+cargo build --release --locked --target wasm32-wasip1
+node browser/build.mjs
+node --test browser/engine.test.mjs
+```
+
+将生成的 **dist** 目录直接上传到 Cloudflare Pages 即可，所有运行依赖均在目录内。也可用本地静态 HTTP 服务打开该目录。首次在线打开并完成离线缓存后，可在同一浏览器、同一站点断网刷新使用。Service Worker 需要 HTTPS 或 localhost。在线地址和 localhost 各自拥有独立数据库。
+
+浏览器数据库操作目前将所选库的文件载入内存，写提交时保存整份快照，容量受浏览器内存和站点存储配额限制。后台维护进程和操作系统路径属于桌面版；浏览器中可使用 SQL 手动执行 OPTIMIZE TABLE。WASI 运行时适配使用 @bjorn3/browser_wasi_shim 0.4.2，许可位于 browser/vendor/wasi/LICENSE。

@@ -1,3 +1,4 @@
+import {request as localRequest, closeTerminal} from './transport.js'
 import { setupFiles } from './files.js'
 const $ = id => document.getElementById(id)
 const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -113,7 +114,7 @@ async function submit(kind) {
   const sql = $('sql').value
   const database = $('db').value
   try {
-    const response = await fetch('/' + kind, {
+    const response = await localRequest('/' + kind, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql, database }),
     })
@@ -177,7 +178,7 @@ async function terminalRun(sql) {
   const database = terminalSession ? terminalDatabase : $('db').value
   terminalLine($('terminal-prompt').textContent + ' ' + sql)
   try {
-    const response = await fetch('/terminal', {
+    const response = await localRequest('/terminal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql, database, session: terminalSession }),
@@ -223,7 +224,7 @@ $('terminal-reset').onclick = () => terminalRun('.quit')
 window.addEventListener('pagehide', event => {
   if (event.persisted || !terminalSession) return
   const body = JSON.stringify({ session: terminalSession, sql: '.quit' })
-  navigator.sendBeacon('/terminal', new Blob([body], { type: 'application/json' }))
+  closeTerminal(body)
 })
 
 let discovery
@@ -257,7 +258,7 @@ async function discoverRule(check) {
   button.disabled = recheck.disabled = openQuery.disabled = true
   report.textContent = check ? '正在检查最新数据…' : '正在比较候选条件…'
   try {
-    const response = await fetch('/discover', {
+    const response = await localRequest('/discover', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ selection: payload, database }),
     })

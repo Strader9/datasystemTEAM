@@ -1,0 +1,96 @@
+import {runtime} from './engine.js'
+const module = fetch(new URL('./engine.wasm',import.meta.url)).then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.compile(bytes))
+const database = new Promise((resolve,reject)=>{
+  const open = indexedDB.open('datasystem-workbench',1)
+  open.onupgradeneeded = () => open.result.createObjectStore('databases')
+  open.onsuccess = () => resolve(open.result)
+  open.onerror = () => reject(open.error)
+})
+async function load(name) {
+  const db = await database
+  return new Promise((resolve,reject)=>{
+    const req = db.transaction('databases').objectStore('databases').get(name)
+    req.onsuccess = () => resolve(req.result ?? {version:0,files:[]})
+    req.onerror = () => reject(req.error)
+  })
+}
+async function save(name, snapshot, files) {
+  if (!files) return
+  const db = await database
+  await new Promise((resolve,reject)=>{
+    const tx = db.transaction('databases','readwrite')
+    const store = tx.objectStore('databases')
+    const read = store.get(name)
+    read.onsuccess = () => {
+      if ((read.result?.version ?? 0) !== snapshot.version) { tx.abort(); return }
+      store.put({version:snapshot.version+1,files},name)
+    }
+    tx.oncomplete = resolve
+    tx.onabort = () => reject(tx.error ?? Error('数据库已在另一个会话中更新，请重新执行。'))
+  })
+  snapshot.version++
+  snapshot.files = files
+}
+function text(result) {return result.lines.join('\n')}
+function formatted(r) {
+  if (r.lines[0] === 'RESULT_JSON') return {columns:JSON.parse(r.lines[1]),rows:r.lines.slice(2).map(line=>JSON.parse(line)),total:r.count-2}
+  return {text:text(r), warning:r.count>r.lines.length?'输出已截断':''}
+}
+let terminal
+async function dispatch(url, body) {
+  const {pathname,searchParams:p} = new URL(url,'https://local.invalid')
+  const q = pathname==='/file'?{}:JSON.parse(body)
+  const name = pathname==='/demo'?'示例-'+crypto.randomUUID().slice(0,8):(p.get('database')??q.database)?.trim() || '默认数据库'
+  const snapshot = await load(name)
+  const wasm = await module
+  async function run(args,input='',upload) {
+    const r = (await runtime(wasm,snapshot.files,args,input,upload)).run()
+    await save(name,snapshot,r.files)
+    if (r.code) throw Error(r.error || '执行失败')
+    return r
+  }
+  if (pathname==='/terminal') {
+    if (q.session && terminal?.id!==q.session) throw Object.assign(Error('终端会话已失效'),{status:410})
+    if (['.quit','.exit'].includes(q.sql.trim())) {terminal=null;return {output:'会话已关闭。'}}
+    if (!terminal) terminal={id:crypto.randomUUID(),name}
+    if (terminal.name!==name) throw Error('请先关闭旧会话。')
+    try {
+      if (!terminal.vm) {
+        terminal.snapshot=snapshot
+        terminal.vm=await runtime(wasm,snapshot.files,[])
+      }
+      const r=terminal.vm.step(q.sql)
+      await save(name,terminal.snapshot,r.files)
+      if (!r.transaction) terminal.vm=null
+      return {session:terminal.id,transaction:r.transaction,output:text(r),truncated:r.count>r.lines.length}
+    } catch(error) {terminal=null;throw Object.assign(error,{status:410})}
+  }
+  if (pathname==='/file') {
+    const file='input.'+p.get('ext'), path='/'+file
+    const args=p.get('action')==='import'?['--import-file','/db',p.get('table'),path]:[p.get('action')==='sheets'?'--file-sheets':'--preview-file',path]
+    if(p.has('sheet'))args.push(p.get('sheet'))
+    return JSON.parse(text(await run(args,'',{name:file,bytes:await body.arrayBuffer()})))
+  }
+  if (pathname==='/discover') return JSON.parse(text(await run(['--discover','/db'],JSON.stringify(q.selection))))
+  let sql=q.sql
+  if (pathname==='/demo') {
+    const records=Array.from({length:10000},(_,i)=>'('+ (i+1)+','+(i+1)*3+')')
+    await run(['/db'],"BEGIN; CREATE TABLE samples(id INT,amount INT); INSERT INTO samples VALUES "+records.join(',')+"; CREATE INDEX samples_id ON samples(id); CREATE TABLE shipments(id INT,zone INT,batch TEXT); INSERT INTO shipments VALUES(103,2,'Q7'),(404,2,'A1'),(519,2,'Q7'),(812,1,'A1'),(2407,2,'Q7'); COMMIT;")
+    sql='SELECT id FROM samples WHERE id IN (3, 5001, 9000);'
+  }
+  const response={database:name}
+  if(pathname==='/demo')response.sql=sql
+  if(pathname!=='/compare')response.result=formatted(await run(pathname==='/script'?['/db']:['--workbench-json','/db'],sql))
+  if(pathname==='/demo'||pathname==='/compare'){
+    const [auto,full]=text(await run(['--compare','/db'],sql)).split('\nPLAN_SEPARATOR\n')
+    response.auto={text:auto};response.full={text:full}
+  }
+  return response
+}
+let queue=Promise.resolve()
+self.onmessage=({data:{id,url,body}})=>{
+  queue=queue.then(async()=>{
+    try{self.postMessage({id,data:await dispatch(url,body),status:200})}
+    catch(error){self.postMessage({id,data:{error:error.message},status:error.status??400})}
+  })
+}

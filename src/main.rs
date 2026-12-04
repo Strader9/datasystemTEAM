@@ -192,33 +192,7 @@ fn gui_terminal(directory: &Path, use_indexes: bool) -> Result<()> {
     let mut transaction = None;
     for line in io::stdin().lock().lines() {
         let command: TerminalCommand = serde_json::from_str(&line?)?;
-        let result = match command.sql.trim() {
-            ".help" => {
-                println!(
-                    ".tables   列出数据表\n.help     查看帮助\n支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
-                );
-                Ok(())
-            }
-            ".tables" => terminal_tables(directory, transaction.as_ref()),
-            _ => Parser::parse_sql(&GenericDialect {}, &command.sql)
-                .map_err(Into::into)
-                .and_then(|statements| {
-                    run_statements(
-                        directory,
-                        statements,
-                        use_indexes,
-                        OutputFormat::Text,
-                        &mut transaction,
-                    )
-                }),
-        };
-        if let Err(error) = result {
-            if transaction.take().is_some() {
-                println!("事务已回滚：{error}");
-            } else {
-                println!("错误：{error}");
-            }
-        }
+        terminal_step(directory, use_indexes, &mut transaction, &command.sql);
         println!(
             "{} {}",
             command.id,
@@ -227,6 +201,53 @@ fn gui_terminal(directory: &Path, use_indexes: bool) -> Result<()> {
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+fn terminal_step(
+    directory: &Path,
+    use_indexes: bool,
+    transaction: &mut Option<Transaction>,
+    sql: &str,
+) {
+    let result = match sql.trim() {
+        ".help" => {
+            println!(
+                ".tables   列出数据表\n.help     查看帮助\n支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
+            );
+            Ok(())
+        }
+        ".tables" => terminal_tables(directory, transaction.as_ref()),
+        _ => Parser::parse_sql(&GenericDialect {}, sql)
+            .map_err(Into::into)
+            .and_then(|statements| {
+                run_statements(
+                    directory,
+                    statements,
+                    use_indexes,
+                    OutputFormat::Text,
+                    transaction,
+                )
+            }),
+    };
+    if let Err(error) = result {
+        if transaction.take().is_some() {
+            println!("事务已回滚：{error}");
+        } else {
+            println!("错误：{error}");
+        }
+    }
+}
+
+#[cfg(target_os = "wasi")]
+#[unsafe(no_mangle)]
+pub extern "C" fn browser_step() -> u32 {
+    thread_local! { static TX: std::cell::RefCell<Option<Transaction>> = const { std::cell::RefCell::new(None) }; }
+    TX.with_borrow_mut(|tx| {
+        let sql = std::fs::read_to_string("/command").expect("browser command");
+        terminal_step(Path::new("/db"), true, tx, &sql);
+        io::stdout().flush().expect("browser output");
+        u32::from(tx.is_some())
+    })
 }
 
 fn terminal_tables(directory: &Path, transaction: Option<&Transaction>) -> Result<()> {

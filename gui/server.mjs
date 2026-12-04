@@ -54,6 +54,7 @@ const assets = {
   '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
   '/app.js': ['app.js', 'text/javascript'],
+  '/transport.js': ['transport.js', 'text/javascript'],
   '/files.js': ['files.js', 'text/javascript'],
 }
 
