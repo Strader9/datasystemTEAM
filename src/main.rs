@@ -542,8 +542,8 @@ fn execute(
                     );
                 }
             }
+            store.observe(&name, None)?;
             store.insert(&name, &rows)?;
-            store.track_insert(&name, &rows)?;
             println!("INSERT {}", rows.len());
         }
         Statement::Update {

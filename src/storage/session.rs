@@ -31,7 +31,7 @@ impl Store {
 impl Session {
     pub fn begin(base: &Path, read_only: bool) -> Result<Self> {
         let store = Store::open(base, true)?;
-        store.points.replace(Some(Default::default()));
+        store.observations.replace(Some(Default::default()));
         let catalog = store.tables()?;
         store.catalog_read.set(false);
         Ok(Self {
@@ -94,7 +94,7 @@ impl Session {
         let reads = self.store.reads.borrow();
         for table in reads.union(&writes) {
             if self.store.revision(table)? != tx.store.revision(table)? {
-                if self.store.merge_points(&tx.store, table)? {
+                if self.store.merge_versions(&tx.store, table)? {
                     overlay.remove(table);
                     continue;
                 }

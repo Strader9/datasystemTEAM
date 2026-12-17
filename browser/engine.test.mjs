@@ -82,3 +82,21 @@ test('browser validates foreign keys and runs indexed analytics',async()=>{
   const r=await run(seed.files,'SELECT p.id, c.pid, RANK() OVER(ORDER BY p.id) AS r FROM p LEFT JOIN c ON p.id=c.pid WHERE p.id IN (SELECT id FROM p) ORDER BY r;')
   assert.deepEqual(r.lines,['p.id\tc.pid\tr','1\tNULL\t1','2\t2\t2'])
 })
+
+test('range validation detects phantoms without conflicting on unrelated writes',async()=>{
+  const wasm=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const run=async(files,sql)=>(await runtime(wasm,files,['/db'],sql)).run()
+  const seed=await run([],'CREATE TABLE t(x INT,v INT); INSERT INTO t VALUES (1,1),(2,1),(10,3);')
+  const edit=async()=>{
+    const vm=await runtime(wasm,seed.files,[])
+    assert.deepEqual(vm.step('BEGIN; UPDATE t SET v=v+1 WHERE x BETWEEN 1 AND 5;').lines,['BEGIN','UPDATE 2'])
+    return vm
+  }
+  const ok=await edit(), bad=await edit()
+  const a=await run(seed.files,'UPDATE t SET v=9 WHERE x>5;')
+  const b=ok.step('COMMIT;',a.files)
+  assert.deepEqual(b.lines,['COMMIT'])
+  assert.deepEqual((await run(b.files,'SELECT SUM(v) AS n FROM t;')).lines,['n','13'])
+  const c=await run(seed.files,'INSERT INTO t VALUES (4,0);')
+  assert.match(bad.step('COMMIT;',c.files).lines[0],/40001/)
+})
