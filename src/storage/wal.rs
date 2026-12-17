@@ -18,14 +18,53 @@ struct Log {
 fn dir(base: &Path, name: &str) -> PathBuf {
     base.join(format!(".redo-{}", name.trim_start_matches(".generation-")))
 }
+pub(super) fn discard(base: &Path, name: &str) {
+    let path = dir(base, name);
+    if path.join(".journal").is_file() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+fn read_manifest(base: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    match fs::read(base.join(name)) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 fn load(base: &Path) -> Result<Option<Log>> {
-    let b = match fs::read(base.join("commit.wal")) {
-        Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
+    Ok(inspect(base)?.map(|(log, _, _)| log))
+}
+
+// The primary rename commits. A mirror from an older generation must
+// never roll back an acknowledged pointer when the primary is unreadable.
+fn inspect(base: &Path) -> Result<Option<(Log, Vec<u8>, bool)>> {
+    let primary = read_manifest(base, "commit.wal")?;
+    let mirror = read_manifest(base, "commit.mirror")?;
+    let present = primary.is_some();
+    if let Some(b) = primary
+        && let Ok(log) = decode(&b)
+    {
+        let degraded = mirror.as_ref() != Some(&b);
+        return Ok(Some((log, b, degraded)));
+    }
+    if let Some(b) = mirror {
+        let log = decode(&b)?;
+        if let Some(pointer) = read_manifest(base, "current-generation")?
+            && pointer != log.generation.as_bytes()
+        {
+            return Err("WAL mirror conflicts with generation pointer".into());
+        }
+        return Ok(Some((log, b, true)));
+    }
+    if present {
+        return Err("invalid commit WAL checksum".into());
+    }
+    Ok(None)
+}
+
+fn decode(b: &[u8]) -> Result<Log> {
     if b.starts_with(b"DSW1 ") {
-        let data = std::str::from_utf8(&b)?;
+        let data = std::str::from_utf8(b)?;
         let name = data
             .split_whitespace()
             .nth(1)
@@ -33,10 +72,10 @@ fn load(base: &Path) -> Result<Option<Log>> {
         if generation_name(name)
             && data == format!("DSW1 {name} {:08x}\n", page_checksum(name.as_bytes()))
         {
-            return Ok(Some(Log {
+            return Ok(Log {
                 generation: name.into(),
                 files: BTreeMap::new(),
-            }));
+            });
         }
         return Err("invalid commit WAL checksum".into());
     }
@@ -56,7 +95,7 @@ fn load(base: &Path) -> Result<Option<Log>> {
     {
         return Err("invalid WAL manifest".into());
     }
-    Ok(Some(log))
+    Ok(log)
 }
 
 #[cfg(not(windows))]
@@ -108,7 +147,14 @@ fn copy_pages(path: &Path, mut dest: impl Write) -> Result<Image> {
     })
 }
 
-pub(super) fn prepare(base: &Path, published: &Path) -> Result<NamedTempFile> {
+fn synced(base: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    let mut tmp = NamedTempFile::new_in(base)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+pub(super) fn prepare(base: &Path, published: &Path) -> Result<[NamedTempFile; 2]> {
     let generation = published
         .file_name()
         .unwrap()
@@ -150,18 +196,22 @@ pub(super) fn prepare(base: &Path, published: &Path) -> Result<NamedTempFile> {
     sync_directory(base)?;
     failpoint("after_frames");
     let bytes = serde_json::to_vec(&Log { generation, files })?;
-    let mut tmp = NamedTempFile::new_in(base)?;
-    tmp.write_all(b"DSW2")?;
-    tmp.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    Ok(tmp)
+    let mut data = b"DSW2".to_vec();
+    data.extend(crc32fast::hash(&bytes).to_le_bytes());
+    data.extend(bytes);
+    Ok([synced(base, &data)?, synced(base, &data)?])
 }
 
-pub(super) fn publish(base: &Path, tmp: NamedTempFile) -> Result<()> {
-    replace(tmp, &base.join("commit.wal"))?;
-    sync_directory(base).map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
-    Ok(())
+pub(super) fn publish(base: &Path, [primary, mirror]: [NamedTempFile; 2]) -> Result<()> {
+    replace(primary, &base.join("commit.wal"))?;
+    let finish = || -> Result<()> {
+        sync_directory(base)?;
+        failpoint("after_primary");
+        replace(mirror, &base.join("commit.mirror"))?;
+        sync_directory(base)?;
+        Ok(())
+    };
+    finish().map_err(|e| format!("commit outcome uncertain, reopen database: {e}").into())
 }
 
 // Only the writer under the publication lock may retire a checkpoint.
@@ -207,10 +257,40 @@ fn verified(file: &Path, img: &Image) -> Result<bool> {
     Ok(check.len == img.len && check.pages == img.pages)
 }
 
+// A torn write can damage different pages in the two copies. Never
+// replace either file before a complete verified image has been staged.
+fn reconstruct(dest: &Path, alternate: &Path, img: &Image) -> Result<NamedTempFile> {
+    let mut tmp = NamedTempFile::new_in(dest.parent().ok_or("missing parent")?)?;
+    let mut inputs = [File::open(dest).ok(), File::open(alternate).ok()];
+    let mut buf = [0; PAGE_SIZE];
+    for (index, crc) in img.pages.iter().enumerate() {
+        let offset = index as u64 * PAGE_SIZE as u64;
+        let page = &mut buf[..(img.len - offset).min(PAGE_SIZE as u64) as usize];
+        if !inputs.iter_mut().flatten().any(|f| {
+            f.seek(SeekFrom::Start(offset)).is_ok()
+                && f.read_exact(page).is_ok()
+                && crc32fast::hash(page) == *crc
+        }) {
+            return Err(format!(
+                "WAL page checksum mismatch: {} page {index}",
+                dest.display()
+            )
+            .into());
+        }
+        tmp.write_all(page)?;
+    }
+    tmp.as_file().set_modified(img.modified)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
 fn repair(base: &Path, full: bool) -> Result<usize> {
     let lock = open_lock(&base.join("publication.lock"))?;
     lock.lock()?;
-    let m = load(base)?.ok_or("no committed WAL")?;
+    let (m, bytes, degraded) = inspect(base)?.ok_or("no committed WAL")?;
+    let full = full
+        || degraded
+        || read_manifest(base, "current-generation")?.as_deref() != Some(m.generation.as_bytes());
     let root = base.join(&m.generation);
     let redo = dir(base, &m.generation);
     if !root.is_dir() {
@@ -222,27 +302,36 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
     if fs::symlink_metadata(&root)?.file_type().is_symlink() {
         return Err("invalid generation link".into());
     }
+    if !m.files.is_empty() {
+        fs::create_dir_all(&redo)?;
+        if fs::symlink_metadata(&redo)?.file_type().is_symlink() {
+            return Err("invalid redo link".into());
+        }
+        if !redo.join(".journal").try_exists()? {
+            File::create_new(redo.join(".journal"))?.sync_all()?;
+        }
+    }
     let mut repairs = Vec::new();
+    let mut images = Vec::new();
     for (name, img) in &m.files {
         let dest = root.join(name);
         let source = redo.join(name);
         if !full && !suspicious(&dest, img) {
             continue;
         }
-        if verified(&dest, img)? {
-            if full && !verified(&source, img)? {
-                return Err(format!("invalid WAL image for {name}").into());
-            }
-            continue;
+        let live_ok = verified(&dest, img)?;
+        if !live_ok {
+            repairs.push((reconstruct(&dest, &source, img)?, dest.clone()));
         }
-        let mut tmp = NamedTempFile::new_in(&root)?;
-        let copy = copy_pages(&source, std::io::BufWriter::new(&mut tmp))?;
-        if copy.pages != img.pages || copy.len != img.len {
-            return Err(format!("WAL page checksum mismatch: {name}").into());
+        if (full || !live_ok) && !verified(&source, img)? {
+            images.push((reconstruct(&source, &dest, img)?, source));
         }
-        tmp.as_file().set_modified(img.modified)?;
-        tmp.as_file().sync_all()?;
-        repairs.push((tmp, dest));
+    }
+    if !images.is_empty() {
+        for (tmp, dest) in images {
+            replace(tmp, &dest)?;
+        }
+        sync_directory(&redo)?;
     }
     let count = repairs.len();
     for (tmp, dest) in repairs {
@@ -250,6 +339,14 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
         failpoint("during_recovery");
     }
     sync_directory(&root)?;
+    if degraded {
+        for name in ["commit.wal", "commit.mirror"] {
+            if read_manifest(base, name)?.as_ref() != Some(&bytes) {
+                replace(synced(base, &bytes)?, &base.join(name))?;
+                sync_directory(base)?;
+            }
+        }
+    }
     let mut ptr = NamedTempFile::new_in(base)?;
     ptr.write_all(m.generation.as_bytes())?;
     ptr.as_file().sync_all()?;
@@ -259,9 +356,10 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
 }
 
 pub(super) fn recover(base: &Path) -> Result<()> {
-    if let Some(m) = load(base)? {
+    if let Some((m, _, degraded)) = inspect(base)? {
         let root = base.join(&m.generation);
-        if !root.is_dir()
+        if degraded
+            || !root.is_dir()
             || fs::read(base.join("current-generation")).ok().as_deref()
                 != Some(m.generation.as_bytes())
             || m.files
@@ -275,7 +373,7 @@ pub(super) fn recover(base: &Path) -> Result<()> {
 }
 
 pub fn scrub(base: &Path) -> Result<usize> {
-    if !base.join("commit.wal").is_file() {
+    if !base.join("commit.wal").is_file() && !base.join("commit.mirror").is_file() {
         return Err("no committed WAL".into());
     }
     let writer = open_lock(&base.join("database.lock"))?;

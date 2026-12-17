@@ -10,8 +10,9 @@ fn redo_survives_interruption_before_and_after_pointer_switch() {
     for (phase, id, count) in [
         ("after_frames", 99, 0),
         ("before_publish", 1, 0),
-        ("after_wal", 2, 1),
-        ("after_publish", 3, 2),
+        ("after_primary", 1, 1),
+        ("after_wal", 2, 2),
+        ("after_publish", 3, 3),
     ] {
         std::fs::write(&script, format!("INSERT INTO t VALUES ({id});")).unwrap();
         let process = std::process::Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
@@ -27,9 +28,16 @@ fn redo_survives_interruption_before_and_after_pointer_switch() {
         );
     }
     std::fs::remove_file(db.join("current-generation")).unwrap();
-    assert_eq!(run("SELECT id FROM t ORDER BY id;"), "id\n2\n3\n");
+    assert_eq!(run("SELECT id FROM t ORDER BY id;"), "id\n1\n2\n3\n");
     assert!(db.join("current-generation").is_file());
     std::fs::write(db.join("commit.wal"), "DSW1 .generation-bad 00000000").unwrap();
+    assert_eq!(run("SELECT id FROM t ORDER BY id;"), "id\n1\n2\n3\n");
+    assert_eq!(
+        std::fs::read(db.join("commit.wal")).unwrap(),
+        std::fs::read(db.join("commit.mirror")).unwrap()
+    );
+    std::fs::write(db.join("commit.wal"), b"DSW2").unwrap();
+    std::fs::write(db.join("commit.mirror"), b"DSW2").unwrap();
     assert!(!execute(&db, "SELECT id FROM t;", true).status.success());
 }
 
@@ -56,6 +64,17 @@ fn replay_repairs_pages_and_survives_a_second_crash() {
     let data = fs::read(&rows).unwrap();
     let mut corrupt = data.clone();
     corrupt[7] ^= 1;
+    let stamp = fs::metadata(&rows).unwrap().modified().unwrap();
+    fs::write(&rows, &corrupt).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&rows)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    fs::remove_file(db.join("commit.mirror")).unwrap();
+    assert_eq!(run("SELECT COUNT(*) AS n FROM t;"), "n\n3\n");
+    assert_eq!(fs::read(&rows).unwrap(), data);
     fs::write(&rows, &corrupt).unwrap();
     fs::remove_file(&index).unwrap();
     fs::write(find("schema"), "").unwrap();
@@ -87,4 +106,44 @@ fn replay_repairs_pages_and_survives_a_second_crash() {
     fs::write(&rows, b"broken").unwrap();
     assert!(!recover().output().unwrap().status.success());
     assert_eq!(fs::read(&rows).unwrap(), b"broken");
+}
+
+#[test]
+fn complementary_torn_pages_rebuild_both_files() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let vals = (0..1200)
+        .map(|i| format!("({i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    query(
+        &db,
+        &format!("CREATE TABLE t(k INT); INSERT INTO t VALUES {vals};"),
+        true,
+    );
+    let name = fs::read_to_string(db.join("current-generation")).unwrap();
+    let live = fs::read_dir(db.join(&name))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.metadata().unwrap().len() >= 8192
+                && p.extension().unwrap().to_string_lossy().starts_with("rows")
+        })
+        .unwrap();
+    let redo = db
+        .join(name.replace(".generation-", ".redo-"))
+        .join(live.file_name().unwrap());
+    let bytes = fs::read(&live).unwrap();
+    let mut damaged = bytes.clone();
+    damaged[42] ^= 7;
+    fs::write(&live, damaged).unwrap();
+    fs::write(&redo, &bytes[..4096]).unwrap();
+    fs::remove_file(db.join("current-generation")).unwrap();
+    assert_eq!(
+        query(&db, "SELECT COUNT(*) AS n FROM t;", true),
+        "n\n1200\n"
+    );
+    assert_eq!(fs::read(live).unwrap(), bytes);
+    assert_eq!(fs::read(redo).unwrap(), bytes);
 }

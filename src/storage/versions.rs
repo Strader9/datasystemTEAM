@@ -53,8 +53,8 @@ impl Store {
     }
 
     pub(super) fn merge_versions(&self, latest: &Store, table: &str) -> Result<bool> {
-        let mut tracking = self.observations.borrow_mut();
-        let Some(observed) = tracking.as_mut().and_then(|m| m.remove(table)) else {
+        let tracking = self.observations.borrow();
+        let Some(observed) = tracking.as_ref().and_then(|m| m.get(table)) else {
             return Ok(false);
         };
         let mut current = latest.table_file(table)?;

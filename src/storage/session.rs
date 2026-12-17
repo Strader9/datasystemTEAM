@@ -84,9 +84,19 @@ impl Session {
         if writes.is_empty() {
             return Ok(());
         }
-        // Take the short-lived publisher lock BEFORE checking revisions. Overlay
-        // only dirty tables so independent concurrent commits survive.
-        let tx = Transaction::begin(&self.base)?;
+        #[cfg(not(target_os = "wasi"))]
+        for _ in 0..2 {
+            if self.publish(Transaction::optimistic(&self.base)?)? {
+                return Ok(());
+            }
+        }
+        // Under sustained contention finish under the regular writer lock.
+        self.publish(Transaction::begin(&self.base)?)?;
+        Ok(())
+    }
+
+    fn publish(&self, tx: Transaction) -> Result<bool> {
+        let writes = self.store.writes.borrow();
         if self.store.catalog_read.get() && self.catalog != tx.store.tables()? {
             return Err("40001: catalog changed; retry entire transaction".into());
         }
@@ -136,6 +146,6 @@ impl Session {
             "/access",
             serde_json::to_vec(&(stems(&reads), stems(&writes), self.store.catalog_read.get()))?,
         )?;
-        tx.commit()
+        tx.try_commit()
     }
 }

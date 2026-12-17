@@ -60,6 +60,7 @@ pub struct Store {
     writes: std::cell::RefCell<HashSet<String>>,
     catalog_read: std::cell::Cell<bool>,
     root: PathBuf,
+    _source: PathBuf,
     _snapshot: Option<tempfile::TempDir>,
     _lock: File,
 }
@@ -68,6 +69,8 @@ pub struct Transaction {
     pub store: Store,
     base: PathBuf,
     staged: tempfile::TempDir,
+    #[cfg(not(target_os = "wasi"))]
+    preparation: Option<File>,
 }
 
 impl Transaction {
@@ -92,13 +95,19 @@ impl Transaction {
             Err(std::fs::TryLockError::WouldBlock) => false,
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         };
+        #[cfg(not(target_os = "wasi"))]
+        let cleanup = open_lock(&base.join("prepare.lock"))?;
+        #[cfg(not(target_os = "wasi"))]
+        let reclaim = cleanup.try_lock().is_ok();
+        #[cfg(target_os = "wasi")]
+        let reclaim = true;
         // The pointer is authoritative. Leftover generations were either
         // interrupted before publication or replaced by a later commit.
         for entry in fs::read_dir(&base)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && entry.file_name().to_str().is_some_and(|name| {
-                    generation_name(name)
+                    reclaim && generation_name(name)
                         || reclaim_snapshots
                             && name
                                 .strip_prefix(".snapshot-")
@@ -112,9 +121,25 @@ impl Transaction {
             }
         }
         #[cfg(not(target_os = "wasi"))]
-        wal::cleanup(&base, &writer.root)?;
+        if reclaim {
+            wal::cleanup(&base, &writer.root)?;
+        }
         drop(snapshots);
         drop(publication);
+        Self::stage(base, writer, None)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    fn optimistic(base: &Path) -> Result<Self> {
+        let base = fs::canonicalize(base)?;
+        // Never wait for exclusive preparation access while holding database.lock.
+        let guard = open_lock(&base.join("prepare.lock"))?;
+        guard.lock_shared()?;
+        let writer = Store::open(&base, true)?;
+        Self::stage(base, writer, Some(guard))
+    }
+
+    fn stage(base: PathBuf, writer: Store, _guard: Option<File>) -> Result<Self> {
         let staged = tempfile::Builder::new()
             .prefix(".generation-")
             .tempdir_in(&base)?;
@@ -126,10 +151,19 @@ impl Transaction {
             },
             base,
             staged,
+            #[cfg(not(target_os = "wasi"))]
+            preparation: _guard,
         })
     }
 
     pub fn commit(self) -> Result<()> {
+        if !self.try_commit()? {
+            return Err("40001: stale transaction".into());
+        }
+        Ok(())
+    }
+
+    fn try_commit(self) -> Result<bool> {
         self.store.validate_rules()?;
         // Never truncate a linked revision file: older snapshots share its inode.
         for table in self.store.writes.borrow().iter() {
@@ -152,14 +186,26 @@ impl Transaction {
             .ok_or("invalid transaction generation path")?;
         pointer.write_all(name.as_bytes())?;
         pointer.as_file().sync_all()?;
-        // Keep the new generation before publishing it. A process exit
-        // before the rename leaves the previous pointer intact.
-        let published = self.staged.keep();
+        let published = self.staged.path().to_owned();
         sync_directory(&published)?;
         sync_directory(&self.base)?;
         #[cfg(not(target_os = "wasi"))]
         let journal = wal::prepare(&self.base, &published)?;
         failpoint("before_publish");
+        #[cfg(not(target_os = "wasi"))]
+        let _writer = if self.preparation.is_some() {
+            let guard = open_lock(&self.base.join("database.lock"))?;
+            guard.lock()?;
+            wal::recover(&self.base)?;
+            if current_generation(&self.base)? != self.store._source {
+                wal::discard(&self.base, name);
+                return Ok(false);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let _ = self.staged.keep();
         let publication = open_lock(&self.base.join("publication.lock"))?;
         #[cfg(not(target_os = "wasi"))]
         publication.lock()?;
@@ -180,7 +226,21 @@ impl Transaction {
             .map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
         failpoint("after_publish");
         #[cfg(not(target_os = "wasi"))]
-        let _ = wal::cleanup(&self.base, &published);
+        {
+            drop(self.preparation);
+            if let Ok(guard) = open_lock(&self.base.join("prepare.lock"))
+                && guard.try_lock().is_ok()
+            {
+                let _ = wal::cleanup(&self.base, &published);
+            } else if let Some(old) = previous
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| generation_name(s))
+                && previous != self.base
+            {
+                wal::discard(&self.base, old);
+            }
+        }
         drop(publication);
         if previous.parent() == Some(self.base.as_path())
             && previous
@@ -190,7 +250,7 @@ impl Transaction {
         {
             let _ = fs::remove_dir_all(previous);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -289,6 +349,7 @@ impl Store {
             wal::recover(path)?;
             return Ok(Self {
                 root: current_generation(path)?,
+                _source: path.to_owned(),
                 _snapshot: None,
                 observations: Default::default(),
                 reads: Default::default(),
@@ -315,6 +376,7 @@ impl Store {
         drop(lock);
         Ok(Self {
             root: snapshot.path().to_owned(),
+            _source: source,
             _snapshot: Some(snapshot),
             observations: Default::default(),
             reads: Default::default(),
@@ -1085,6 +1147,41 @@ mod tests {
         assert_eq!(
             Store::open(path, true)?.scan("t", ranges())?.rows,
             rows(&[99])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_candidates_have_one_winner() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let tx = Transaction::begin(base)?;
+        tx.store.create(
+            "t",
+            &[Column {
+                name: "id".into(),
+                kind: Kind::Int,
+            }],
+        )?;
+        tx.commit()?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = |n| {
+                let tx = Transaction::optimistic(base).unwrap();
+                tx.store.insert("t", &[vec![Value::Int(n)]]).unwrap();
+                barrier.wait();
+                tx.try_commit().unwrap()
+            };
+            let a = scope.spawn(move || worker(1));
+            let b = scope.spawn(move || worker(2));
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert_eq!(
+            Store::open(base, true)?
+                .scan("t", BTreeMap::new())?
+                .rows
+                .len(),
+            1
         );
         Ok(())
     }
