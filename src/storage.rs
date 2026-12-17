@@ -48,11 +48,13 @@ pub struct Column {
 
 mod rules;
 mod session;
+mod versions;
 #[cfg(not(target_os = "wasi"))]
 mod wal;
 pub use session::Session;
 
 pub struct Store {
+    points: std::cell::RefCell<Option<versions::Points>>,
     reads: std::cell::RefCell<HashSet<String>>,
     writes: std::cell::RefCell<HashSet<String>>,
     catalog_read: std::cell::Cell<bool>,
@@ -279,6 +281,7 @@ impl Store {
             return Ok(Self {
                 root: current_generation(path)?,
                 _snapshot: None,
+                points: Default::default(),
                 reads: Default::default(),
                 writes: Default::default(),
                 catalog_read: Default::default(),
@@ -304,6 +307,7 @@ impl Store {
         Ok(Self {
             root: snapshot.path().to_owned(),
             _snapshot: Some(snapshot),
+            points: Default::default(),
             reads: Default::default(),
             writes: Default::default(),
             catalog_read: Default::default(),

@@ -33,7 +33,16 @@ export async function runtime(module, files, args, input = '', upload) {
   }
   return {
     run: () => result(wasi.start(instance)),
-    step(sql) {
+    step(sql,latest) {
+      // Active transactions read their private .snapshot directory. Refresh
+      // only the committed base for validation when another tab has published.
+      if (latest) {
+        for (const [name,entry] of db.contents) {
+          if (entry instanceof File && !name.endsWith('.lock')) db.contents.delete(name)
+        }
+        for (const [name,bytes] of latest) db.contents.set(name,new File(bytes))
+        previous=undefined
+      }
       root.dir.contents.set('command', new File(encoder.encode(sql)))
       return result(0, Boolean(instance.exports.browser_step()))
     }

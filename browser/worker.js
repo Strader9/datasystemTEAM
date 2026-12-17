@@ -63,7 +63,9 @@ async function dispatch(url, body) {
         terminal.snapshot=snapshot
         terminal.vm=await runtime(wasm,snapshot.files,[])
       }
-      const r=terminal.vm.step(q.sql)
+      const changed = snapshot.version !== terminal.snapshot.version
+      const r=terminal.vm.step(q.sql, changed ? snapshot.files : undefined)
+      if (changed) terminal.snapshot=snapshot
       await save(name,terminal.snapshot,r.files,r.access)
       if (!r.transaction) terminal.vm=null
       return {session:terminal.id,transaction:r.transaction,output:text(r),truncated:r.count>r.lines.length}

@@ -51,3 +51,23 @@ test('browser sessions validate dependencies before merging disjoint commits',as
   assert.match(session.step('COMMIT;').lines[0],/25P02/)
   assert.deepEqual(session.step('ROLLBACK TO retry; SELECT MAX(id) AS n FROM a HAVING COUNT(*)=1; COMMIT;').lines,['ROLLBACK TO','n','11','COMMIT'])
 })
+
+test('WASM preserves pinned versions and merges separate primary keys',async()=>{
+  const wasm=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const seed=(await runtime(wasm,[],['/db'],'CREATE TABLE t(id INT PRIMARY KEY,v INT); INSERT INTO t VALUES (1,0),(2,0);')).run()
+  assert.equal(seed.code,0,seed.error)
+  const writer=async key=>{
+    const vm=await runtime(wasm,seed.files,[])
+    assert.deepEqual(vm.step('BEGIN; UPDATE t SET v=v+10 WHERE id='+key+';').lines,['BEGIN','UPDATE 1'])
+    return vm
+  }
+  const x=await writer(1), y=await writer(2), z=await writer(1)
+  const first=x.step('COMMIT;')
+  const second=y.step('COMMIT;',first.files)
+  assert.deepEqual(second.lines,['COMMIT'])
+  const stale=z.step('COMMIT;',second.files)
+  assert.match(stale.lines[0],/40001/)
+  assert.equal(stale.files,undefined)
+  const result=(await runtime(wasm,second.files,['/db'],'SELECT SUM(v) AS n FROM t;')).run()
+  assert.deepEqual(result.lines,['n','20'])
+})

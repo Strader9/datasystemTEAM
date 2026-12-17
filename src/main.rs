@@ -211,6 +211,12 @@ fn run_statements(
                     if transaction.read_only && !is_read_only(&statement) {
                         return Err("25006: write in read-only transaction".into());
                     }
+                    if !matches!(
+                        statement,
+                        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
+                    ) {
+                        transaction.store.require_table_validation();
+                    }
                     execute(
                         &transaction.store,
                         statement,
@@ -534,6 +540,7 @@ fn execute(
                 }
             }
             store.insert(&name, &rows)?;
+            store.track_insert(&name, &rows)?;
             println!("INSERT {}", rows.len());
         }
         Statement::Update {

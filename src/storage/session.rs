@@ -31,6 +31,7 @@ impl Store {
 impl Session {
     pub fn begin(base: &Path, read_only: bool) -> Result<Self> {
         let store = Store::open(base, true)?;
+        store.points.replace(Some(Default::default()));
         let catalog = store.tables()?;
         store.catalog_read.set(false);
         Ok(Self {
@@ -89,9 +90,14 @@ impl Session {
         if self.store.catalog_read.get() && self.catalog != tx.store.tables()? {
             return Err("40001: catalog changed; retry entire transaction".into());
         }
+        let mut overlay = writes.clone();
         let reads = self.store.reads.borrow();
         for table in reads.union(&writes) {
             if self.store.revision(table)? != tx.store.revision(table)? {
+                if self.store.merge_points(&tx.store, table)? {
+                    overlay.remove(table);
+                    continue;
+                }
                 return Err(format!(
                     "40001: concurrent change to {table}; retry entire transaction"
                 )
@@ -111,7 +117,7 @@ impl Session {
                 })
                 .collect::<HashSet<_>>()
         };
-        let dirty = stems(&writes);
+        let dirty = stems(&overlay);
         let include = |path: &Path| {
             path.file_stem()
                 .and_then(|s| s.to_str())
@@ -128,7 +134,7 @@ impl Session {
         #[cfg(target_os = "wasi")]
         fs::write(
             "/access",
-            serde_json::to_vec(&(stems(&reads), dirty, self.store.catalog_read.get()))?,
+            serde_json::to_vec(&(stems(&reads), stems(&writes), self.store.catalog_read.get()))?,
         )?;
         tx.commit()
     }

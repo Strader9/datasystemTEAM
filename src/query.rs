@@ -507,6 +507,21 @@ pub fn modify(
         .map(|assignments| bind_assignments(assignments, &fields))
         .transpose()?;
 
+    let point = match &filter {
+        Some(Predicate::Compare(Scalar::Column(c), BinaryOperator::Eq, Scalar::Literal(v)))
+        | Some(Predicate::Compare(Scalar::Literal(v), BinaryOperator::Eq, Scalar::Column(c)))
+            if updates
+                .as_ref()
+                .is_none_or(|set| set.iter().all(|(i, _)| i != c)) =>
+        {
+            Some((*c, v))
+        }
+        _ => {
+            store.require_table_validation();
+            None
+        }
+    };
+    let mut original = None;
     let mut replacement = Vec::new();
     let mut deleted = Vec::new();
     let mut matched = 0;
@@ -521,6 +536,9 @@ pub fn modify(
             return Ok(());
         }
         matched += 1;
+        if point.is_some() {
+            original = Some((pointer, row.clone()));
+        }
         if let Some(updates) = &updates {
             // Evaluate against the original row before applying any assignment.
             let values = updates
@@ -542,6 +560,9 @@ pub fn modify(
         deleted.push(pointer);
         Ok(())
     })?;
+    if let Some((column, key)) = point {
+        store.track_point(&table, column, key, original)?;
+    }
     if !deleted.is_empty() {
         store.apply_changes(&table, &deleted, &replacement)?;
     }
