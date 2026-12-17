@@ -113,3 +113,15 @@ test('WASM reorders joins without changing logical columns',async()=>{
   assert.deepEqual((await run(seed.files,range)).lines,['p.y\tr.v\tq.v','1\tNULL\t2','2\t2\tNULL','3\tNULL\tNULL','4\tNULL\tNULL'])
   assert.match((await run(seed.files,'EXPLAIN ANALYZE '+range)).lines.join(' '),/Sorted Range Join/)
 })
+
+test('Scale stability reports a minimum withdrawal witness without writing', async () => {
+  const module = await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm', import.meta.url)))
+  const seed = (await runtime(module, [], ['/db'],
+    "CREATE TABLE t(id INT PRIMARY KEY, g TEXT, v INT); INSERT INTO t VALUES(1,'a',50),(2,'a',40),(3,'b',89);")).run()
+  assert.equal(seed.code, 0, seed.error)
+  const result = (await runtime(module, seed.files, ['--workbench-json','/db'],
+    'SELECT STABILITY(g,v) FROM t;')).run()
+  assert.equal(result.code, 0, result.error)
+  assert.deepEqual(result.lines.slice(2).map(JSON.parse),
+    [['LEADING','a','90','b','89','1','1','50','[[1]]']])
+})

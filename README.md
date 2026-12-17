@@ -113,6 +113,25 @@ ORDER BY total DESC, customer_id;
 
 `SELECT`、过滤条件和 `UPDATE` 右侧支持整数加减乘除和取余。整数除法向零截断，除零与溢出会报错。`LIKE` 支持 `%`、`_` 和单字符 `ESCAPE`。存储列仍限于非空整数和文本，空输入的 `MIN/MAX/SUM` 返回 NULL。支持 WHERE 中的非关联 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 子查询。外连接没有匹配的列使用 NULL，`COUNT(列)` 只计非空值。当前外连接在内存中构建右表，暂不支持关联子查询。
 
+### 第一名有多稳
+
+Scale 扩展函数 `STABILITY` 分析按组求和的第一名。它计算从领先组至少撤销多少条贡献，才能使该组不再严格领先。分析只读，在当前事务快照中执行。可在新库运行 [稳定性演示](scale/stability.sql)。
+
+```sql
+CREATE TABLE sales_demo (id INT PRIMARY KEY, region TEXT, amount INT);
+INSERT INTO sales_demo VALUES
+    (1,'A',30),(2,'A',40),(3,'A',40),(4,'B',30),(5,'C',20);
+
+SELECT STABILITY(region, amount) FROM sales_demo;
+```
+
+A 组总额 110，B 组 30，差额 80。撤销任意一条最多减少 40，撤销主键 2 和 3 则刚好追平。因此 `min_removals` 为 2，`removed_sum` 为 80，`first_20_keys` 为 `[[2],[3]]`。每个内层数组按主键定义顺序排列。它给出一种最少条数的方案，不保证撤销总额最小，也不代表这些记录有误。
+
+- 单表需要主键，支持复合主键和 WHERE。两个参数分别是分组列和非负整数贡献列。只检查过滤后命中的金额。函数单独占用 SELECT 列表，不与其他聚合、排序、分页或连接混用。
+- `LEADING` 表示存在唯一第一名。按金额降序、主键升序选择记录，任意 k 条的总额都不超过排序后的前 k 条，因此第一次达到差额的前缀就是最少条数。只展示前 20 个主键，数量和总额统计完整方案。
+- `TIED` 表示已并列，最少撤销数为 0。总额相同按组键升序展示。`NO_RIVAL` 表示只有一个组，比较字段为 NULL。空输入只返回表头。
+- 模型只移除贡献，其他组不变，不模拟外键级联、退款或业务联动。分组总额保存在内存中。唯一领先时第二遍扫描只对领先组的正贡献排序，最多需要前 gap 条。排序受 `DATASYSTEM_SORT_MAX_ROWS` 控制，超限可使用临时文件。`EXPLAIN ANALYZE` 显示扫描与排序落盘字节数。
+
 ### 分析窗口
 
 支持 ROW_NUMBER、RANK、DENSE_RANK、NTILE、LAG、LEAD、FIRST_VALUE、LAST_VALUE，以及 SUM、COUNT、MIN、MAX 的窗口形式。参数使用列名，COUNT 也接受 *。LAG 和 LEAD 的偏移量为非负整数字面量，默认偏移一行，超出分区时返回指定常量或 NULL。NTILE 将余数优先分给前面的桶。

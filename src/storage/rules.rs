@@ -52,6 +52,10 @@ fn action(value: &Option<ReferentialAction>) -> bool {
 }
 
 impl Store {
+    pub(crate) fn primary_columns(&self, table: &str) -> Result<Option<Vec<usize>>> {
+        Ok(self.rules(table)?.primary)
+    }
+
     pub(super) fn rules(&self, name: &str) -> Result<Rules> {
         match fs::read(self.path(name, "rules")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
