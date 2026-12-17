@@ -68,3 +68,5 @@ header{border-bottom:1px solid var(--edge);padding-bottom:23px}h1{font-size:clam
 .file-picker{position:relative;border:1px solid var(--edge);border-radius:8px;padding:8px 16px;color:var(--ink);cursor:pointer;overflow:hidden}
 .file-picker input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}.file-picker:focus-within{outline:2px solid var(--accent)}
 #import-controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}#file-sheet{max-width:100%;padding:6px;color:var(--ink);background:var(--card)}.actions{flex-wrap:wrap}
+#query .bar, #query .actions { flex-wrap: wrap }
+#simulate { color: #96e5d0; border-color: #39786c }

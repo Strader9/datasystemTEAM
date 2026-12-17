@@ -155,6 +155,30 @@ SELECT STABILITY_PATH(region, amount) FROM sales_demo;
 
 模拟查询只扫描一次原表，按旧排名和新排名分别排序。分组和排序可根据 DATASYSTEM_GROUP_MAX_ACTIVE 和 DATASYSTEM_SORT_MAX_ROWS 使用临时文件。构建发布版后运行 `node scale/check-scenarios.mjs`，用逐个尝试增量的办法核对 256 组四方竞争场景。
 
+### 追踪贡献、反推调整方案、模拟事务
+
+在一个新演示库中依次运行以下命令。第一条创建样例表，第二条在私有快照里试算，第三条在独立临时库里做穷举对照。
+
+```powershell
+.\target\release\datasystem_team.exe .\demo-solve scale\stability.sql
+.\target\release\datasystem_team.exe --simulate .\demo-solve scale\simulate.sql
+node scale/check-solve.mjs
+```
+
+| 只读 SQL | 输出含义 |
+|---|---|
+| `SELECT TRACE_SUM(region, amount, 'A') FROM sales_demo;` | 逐条列出 A 组贡献，按金额降序、主键升序排列。running_sum 是累计值，without_row 是去掉本行贡献后的总额。 |
+| `SELECT SOLVE_SUM(region, amount, 'A', 85, 15) FROM sales_demo;` | 以 85 为目标，每条记录最多调整 15。把两条金额 40 分别改为 25、30 即可从 110 降至 85。 |
+| `SELECT SOLVE_LEAD(region, amount, 'B', 90) FROM sales_demo;` | 保持其他组不变，给 B 组找到独占第一所需的最小增量。演示中主键 4 从 30 调至 111，增量 81。 |
+
+以上函数单独占用 SELECT 列表，限定带主键的单表，支持复合主键及 WHERE。按原快照筛选，金额为非负整数。溯源只扫描一次，整数分组可走索引。求解只调整现有行，不能改组键或主键。最后一个参数是每行变化量的绝对上限，必须为正整数。增加时按主键顺序分配，减少时优先选可减少金额最大的行，最后一步只调整剩余差额。这样在固定行集合与统一上限下，修改行数最少。已达标仅返回表头，组不存在、无法达到目标或数值越界时报错。
+
+求解不会执行写入，也不会把唯一键、外键、变更后 WHERE 是否仍成立或并发变化纳入数学模型。可参照 [模拟脚本](scale/simulate.sql) 检验具体写入。示例的 UPDATE 仅对应样例数据。实际操作应根据主键和原值限定目标，重新查询验证。
+
+在本地网页工作台或浏览器版 SQL 编辑器中点击「模拟并回滚」，会模拟整份编辑器内容。Ctrl + Enter 仍为正式执行。浏览器模拟绕过持久化写入。
+
+`--simulate <数据库目录> [SQL 文件]` 可从标准输入读取 SQL。整批语句先通过白名单检查，再在同一个私有事务中运行。允许 SELECT、EXPLAIN ANALYZE、INSERT、UPDATE、DELETE、SAVEPOINT、ROLLBACK TO 和 RELEASE SAVEPOINT。显式 BEGIN、COMMIT、整批 ROLLBACK 和建表等指令会使整批被拒绝。成功或报错都会丢弃私有修改，不发布新数据版本。执行时可能创建临时文件。模拟不检查实际提交时的并发冲突。
+
 ### 分析窗口
 
 支持 ROW_NUMBER、RANK、DENSE_RANK、NTILE、LAG、LEAD、FIRST_VALUE、LAST_VALUE，以及 SUM、COUNT、MIN、MAX 的窗口形式。参数使用列名，COUNT 也接受 *。LAG 和 LEAD 的偏移量为非负整数字面量，默认偏移一行，超出分区时返回指定常量或 NULL。NTILE 将余数优先分给前面的桶。
@@ -291,6 +315,8 @@ CSV 路径使用两遍流式读取。第一遍推断类型并保留八行预览�
 构建发布版后运行 `node scale/benchmark-scenarios.mjs`。脚本在独立临时库中导入 100 万行、10 万组，用 WHAT_IF_EACH 按行调整金额，比较内存与落盘执行的全部输出，检查执行计划后自动清理。内存模式把分组及排序阈值设为 100001，落盘模式都设为 8192。
 
 本机各运行一次，外部分组从两路改为最多十六路归并后，落盘查询从 6533 ms 降至 3360 ms，计划所报累计临时写入从 474498931 字节降至 197893206 字节。该值包含分组与排序重复写入，不是峰值空间。两次输出均与各自的内存执行逐字节一致。时间包含进程启动和结果传输，受缓存及硬件影响。
+
+排序也改为最多十六路归并后，最后一轮直接输出，分页在归并时保留前 OFFSET + LIMIT 行。相同脚本本机一次复测，落盘查询 2367 ms，累计临时写入 144290154 字节，输出仍与内存执行一致。
 
 ## 大查询配置
 

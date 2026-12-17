@@ -18,7 +18,7 @@
 <main>
   <header><div><h1 id="viewTitle">条件发现</h1><label>数据库目录 <input id="db" placeholder="默认 · data"></label></div><button id="demo">运行示例 ↗</button></header>
   <section class="panel" id="query" hidden>
-    <div class="bar"><h2>SQL 编辑器</h2><div class="actions"><button id="script">运行整份脚本</button><button id="compare">对比执行计划</button><button class="primary" id="run">运行 SQL <kbd>Ctrl ↵</kbd></button></div></div>
+    <div class="bar"><h2>SQL 编辑器</h2><div class="actions"><button id="simulate" title="在私有事务中执行整份脚本，结束后自动回滚">模拟并回滚</button><button id="script">运行整份脚本</button><button id="compare">对比执行计划</button><button class="primary" id="run">运行 SQL <kbd>Ctrl ↵</kbd></button></div></div>
     <textarea id="sql" aria-label="SQL 编辑器" spellcheck="false">SELECT id FROM samples WHERE id IN (3, 5001, 9000);</textarea>
 
   </section>

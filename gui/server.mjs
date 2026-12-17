@@ -101,7 +101,7 @@ const server = http.createServer(async (req, res) => {
       if (req.headers.origin !== 'http://' + host || req.headers['content-type'] !== 'application/octet-stream') return reply(403, {error:'仅接受本地工作台请求'})
       return reply(200, await uploadedFile(req, url.searchParams))
     }
-    if (req.method !== 'POST' || !['/run','/script','/compare','/demo','/terminal','/discover'].includes(req.url)) return reply(404, { error: '地址不存在' })
+    if (req.method !== 'POST' || !['/run','/script','/simulate','/compare','/demo','/terminal','/discover'].includes(req.url)) return reply(404, { error: '地址不存在' })
     if (req.headers.origin !== 'http://' + host || !req.headers['content-type']?.startsWith('application/json')) {
       return reply(403, { error: '仅接受本地工作台请求' })
     }
@@ -110,11 +110,16 @@ const server = http.createServer(async (req, res) => {
     let bytes = 0
     for await (const chunk of req) {
       bytes += Buffer.byteLength(chunk)
-      if (bytes > (req.url === '/script' ? uploadLimit * 2 + 1024 : 1048576)) return reply(413, { error: '请求内容过大' })
+      if (bytes > (['/script','/simulate'].includes(req.url) ? uploadLimit * 2 + 1024 : 1048576)) return reply(413, { error: '请求内容过大' })
       raw += chunk
     }
-    const { sql, database, session, selection } = JSON.parse(raw)
+    const { sql, previewSql, database, session, selection } = JSON.parse(raw)
     const target = typeof database === 'string' && database.trim() ? database.trim() : directory
+    if (req.url === '/simulate') {
+      if (typeof previewSql !== 'string' || !previewSql.trim()) throw new Error('请输入模拟脚本')
+      const result = await runEngine(previewSql, ['--simulate', resolve(target)])
+      return reply(200, {result, database:target})
+    }
     if (req.url === '/discover') {
       const result = await execute(JSON.stringify(selection ?? null), false, target, '--discover')
       return reply(200, JSON.parse(result.text))

@@ -1,5 +1,5 @@
 use crate::storage::{Result, Row, Value};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use tempfile::NamedTempFile;
@@ -11,12 +11,14 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+const FAN_IN: usize = 16;
+
 pub struct TopN<'a> {
     heap: BinaryHeap<Candidate<'a>>,
     keys: &'a [SortKey],
     limit: usize,
     max_rows: usize,
-    runs: Vec<Option<NamedTempFile>>,
+    runs: Vec<Vec<NamedTempFile>>,
     spill_bytes: u64,
 }
 
@@ -55,7 +57,7 @@ impl<'a> TopN<'a> {
     }
 
     // Each run retains the original ordinal so ties survive every merge.
-    // Keep at most one run per level and open only two inputs at once.
+    // Carry full levels upward, truncating each sorted stream to the best N.
     fn flush(&mut self) -> Result<()> {
         let mut run = write_run(
             std::mem::take(&mut self.heap)
@@ -64,15 +66,18 @@ impl<'a> TopN<'a> {
                 .map(Ok),
             &mut self.spill_bytes,
         )?;
-        for slot in &mut self.runs {
-            if let Some(other) = slot.take() {
-                run = combine(&other, &run, self.keys, self.limit, &mut self.spill_bytes)?;
-            } else {
-                *slot = Some(run);
+        for level in &mut self.runs {
+            level.push(run);
+            if level.len() < FAN_IN {
                 return Ok(());
             }
+            let files = std::mem::take(level);
+            run = write_run(
+                merge(&files, self.keys)?.take(self.limit),
+                &mut self.spill_bytes,
+            )?;
         }
-        self.runs.push(Some(run));
+        self.runs.push(vec![run]);
         Ok(())
     }
 
@@ -86,18 +91,21 @@ impl<'a> TopN<'a> {
         if !self.heap.is_empty() {
             self.flush()?;
         }
-        let mut runs = self.runs.into_iter().flatten();
-        let mut merged = runs.next().expect("a spilled run exists");
-        for other in runs {
-            merged = combine(
-                &merged,
-                &other,
-                self.keys,
-                self.limit,
+        let mut runs = std::collections::VecDeque::from_iter(self.runs.into_iter().flatten());
+        while runs.len() > FAN_IN {
+            let n = (runs.len() - 2) % (FAN_IN - 1) + 2;
+            let files: Vec<_> = runs.drain(..n).collect();
+            let combined = write_run(
+                merge(&files, self.keys)?.take(self.limit),
                 &mut self.spill_bytes,
             )?;
+            runs.push_front(combined);
         }
-        for (i, item) in read_run(&merged, self.keys)?.enumerate() {
+        // Feed the final merge directly to the consumer, including for full ORDER BY.
+        for (i, item) in merge(runs.make_contiguous(), self.keys)?
+            .take(self.limit)
+            .enumerate()
+        {
             let item = item?;
             if i >= offset {
                 emit(item.row)?;
@@ -136,21 +144,30 @@ fn write_run<'a>(
     Ok(file)
 }
 
-fn combine(
-    a: &NamedTempFile,
-    b: &NamedTempFile,
-    keys: &[SortKey],
-    limit: usize,
-    bytes: &mut u64,
-) -> Result<NamedTempFile> {
-    let mut lhs = read_run(a, keys)?.peekable();
-    let mut rhs = read_run(b, keys)?.peekable();
-    let merge = std::iter::from_fn(|| match (lhs.peek(), rhs.peek()) {
-        (Some(Err(_)), _) | (_, None) => lhs.next(),
-        (Some(Ok(x)), Some(Ok(y))) if x <= y => lhs.next(),
-        _ => rhs.next(),
-    });
-    write_run(merge.take(limit), bytes)
+fn merge<'a>(
+    files: &[NamedTempFile],
+    keys: &'a [SortKey],
+) -> Result<impl Iterator<Item = Result<Candidate<'a>>> + use<'a>> {
+    debug_assert!(files.len() <= FAN_IN);
+    let mut inputs = files
+        .iter()
+        .map(|f| read_run(f, keys))
+        .collect::<Result<Vec<_>>>()?;
+    let mut heads = BinaryHeap::new();
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if let Some(item) = input.next().transpose()? {
+            heads.push(Reverse((item, i)));
+        }
+    }
+    Ok(std::iter::from_fn(move || {
+        let Reverse((item, i)) = heads.pop()?;
+        match inputs[i].next() {
+            Some(Ok(next)) => heads.push(Reverse((next, i))),
+            Some(Err(e)) => return Some(Err(e)),
+            None => (),
+        }
+        Some(Ok(item))
+    }))
 }
 
 struct Candidate<'a> {
@@ -212,6 +229,43 @@ impl PartialEq for Candidate<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spilled_pages_match_stable_sort_across_many_levels() -> Result<()> {
+        let keys = [SortKey {
+            column: 0,
+            ascending: false,
+            nulls_first: true,
+        }];
+        let mut input = Vec::new();
+        for i in 0..(FAN_IN * FAN_IN + 2 * FAN_IN - 1) {
+            input.push(vec![
+                if i % 19 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int((i % 13) as i64)
+                },
+                Value::Int(i as i64),
+            ]);
+        }
+        let mut expected = input.clone();
+        expected.sort_by(|a, b| compare(a, b, &keys));
+        for (limit, offset) in [(usize::MAX, 0), (73, 32), (65, 65)] {
+            let mut sort = TopN::new(&keys, limit, 1);
+            for (i, row) in input.iter().enumerate() {
+                sort.push(row.clone(), i)?;
+            }
+            let mut actual = vec![];
+            assert!(
+                sort.finish(offset, |row| {
+                    actual.push(row);
+                    Ok(())
+                })? > 0
+            );
+            assert_eq!(actual, expected[offset..limit.min(expected.len())]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn keeps_best_rows_with_mixed_keys_and_null_ordering() {

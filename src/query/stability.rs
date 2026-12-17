@@ -40,6 +40,7 @@ pub(super) fn analyze(
     fields: &[Field],
     plan: &Plan,
     filter: Option<&Predicate>,
+    indexed: bool,
     mut sink: Option<&mut OutputSink<'_>>,
 ) -> Result<Stats> {
     let SetExpr::Select(s) = query.body.as_ref() else {
@@ -87,11 +88,6 @@ pub(super) fn analyze(
     if fields[amount].kind != Kind::Int {
         return Err("ranking analysis requires an integer amount".into());
     }
-    let scenario = scenario::Scenario::bind(&name, &args.args[2..], &fields[group].kind, fields)?;
-    let replacement = match &scenario {
-        Some(scenario::Scenario::Reprice(e)) => Some(e),
-        _ => None,
-    };
     let group_limit =
         std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE").map_or(Ok(100_000), |n| n.parse::<usize>())?;
     let max_rows =
@@ -99,6 +95,16 @@ pub(super) fn analyze(
     if group_limit == 0 || max_rows == 0 {
         return Err("group and sort limits must be positive".into());
     }
+    if let Some(request) =
+        solve::Request::bind(&name, &args.args[2..], group, amount, fields, indexed)?
+    {
+        return request.run(store, fields, plan, filter, sink, (group_limit, max_rows));
+    }
+    let scenario = scenario::Scenario::bind(&name, &args.args[2..], &fields[group].kind, fields)?;
+    let replacement = match &scenario {
+        Some(scenario::Scenario::Reprice(e)) => Some(e),
+        _ => None,
+    };
     let mut totals = Groups::new(group_limit, 1 + usize::from(replacement.is_some()));
     let mut kept = 0;
     let scan = store.visit(table, ranges.clone(), None, &mut |row| {

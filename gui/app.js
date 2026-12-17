@@ -99,24 +99,24 @@ function compare(auto, full, sql, database) {
 let busy = false
 async function submit(kind) {
   if (busy) return
-  if ((kind === 'run' || kind === 'script') && terminalTransaction) {
+  if ((kind === 'run' || kind === 'script' || kind === 'simulate') && terminalTransaction) {
     show('terminal')
     terminalLine('请在终端中提交或回滚当前事务，再从编辑器执行 SQL。')
     return
   }
   busy = true
   const status = $('status')
-  const buttons = ['demo', 'run', 'script', 'compare'].map($)
+  const buttons = ['demo', 'run', 'script', 'simulate', 'compare'].map($)
   buttons.forEach(button => button.disabled = true)
   status.dataset.busy = 'true'
   status.dataset.error = 'false'
-  status.textContent = { demo: '正在创建示例数据库并运行对照…', run: 'SQL 执行中…', script: '正在执行整份脚本…', compare: '正在运行两种扫描方案…' }[kind]
+  status.textContent = { demo: '正在创建示例数据库并运行对照…', run: 'SQL 执行中…', script: '正在执行整份脚本…', simulate: '正在私有事务中模拟，结束后自动回滚…', compare: '正在运行两种扫描方案…' }[kind]
   const sql = $('sql').value
   const database = $('db').value
   try {
     const response = await localRequest('/' + kind, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, database }),
+      body: JSON.stringify(kind === 'simulate' ? { previewSql: sql, database } : { sql, database }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error)
@@ -127,7 +127,7 @@ async function submit(kind) {
     }
     if (data.result) result(data.result)
     if (data.auto) lastPlans = [data.auto, data.full, data.sql ?? sql, data.database ?? database]
-    status.textContent = kind === 'demo' ? '示例完成 · 结果与计划已生成' : '执行完成'
+    status.textContent = kind === 'demo' ? '示例完成 · 结果与计划已生成' : kind === 'simulate' ? '模拟完成 · 已回滚，原表未修改' : '执行完成'
     show(kind === 'demo' && !$('discover').hidden ? 'discover' : kind === 'compare' ? 'plans' : 'results')
     if (kind === 'demo' && !$('discover').hidden) {
       $('discovery-table').value = 'shipments'
@@ -145,7 +145,7 @@ async function submit(kind) {
     buttons.forEach(button => button.disabled = false)
   }
 }
-for (const kind of ['demo', 'run', 'script', 'compare']) $(kind).onclick = () => submit(kind)
+for (const kind of ['demo', 'run', 'script', 'simulate', 'compare']) $(kind).onclick = () => submit(kind)
 $('sql').onkeydown = event => {
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
     event.preventDefault()

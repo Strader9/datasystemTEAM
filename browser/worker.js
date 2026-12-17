@@ -78,6 +78,13 @@ async function dispatch(url, body) {
     return JSON.parse(text(await run(args,'',{name:file,bytes:await body.arrayBuffer()})))
   }
   if (pathname==='/discover') return JSON.parse(text(await run(['--discover','/db'],JSON.stringify(q.selection))))
+  if (pathname==='/simulate') {
+    if (typeof q.previewSql!=='string' || !q.previewSql.trim()) throw Error('请输入模拟脚本')
+    // The preview bypasses the persistence path entirely.
+    const r = (await runtime(wasm,snapshot.files,['--simulate','/db'],q.previewSql)).run()
+    if (r.code || r.files) throw Error(r.error || '模拟失败，未保存更改')
+    return {result:formatted(r),database:name}
+  }
   let sql=q.sql
   if (pathname==='/demo') {
     const records=Array.from({length:10000},(_,i)=>'('+ (i+1)+','+(i+1)*3+')')

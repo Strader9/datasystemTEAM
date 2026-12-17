@@ -59,7 +59,14 @@ fn run() -> Result<()> {
     let gui_shell = args.next_if(|arg| arg == "--gui-shell").is_some();
     let shell = args.next_if(|arg| arg == "--shell").is_some();
     let maintain = args.next_if(|arg| arg == "--maintain").is_some();
+    let simulate = args.next_if(|arg| arg == "--simulate").is_some();
+    if simulate && (workbench || shell || gui_shell || maintain || discover) {
+        return Err("--simulate cannot be combined with other modes".into());
+    }
     let compare = args.next_if(|arg| arg == "--compare").is_some();
+    if simulate && (compare || args.peek().is_none()) {
+        return Err("expected --simulate <database> [sql-file]".into());
+    }
     let directory = args
         .next()
         .map(PathBuf::from)
@@ -100,6 +107,9 @@ fn run() -> Result<()> {
     }
 
     let statements = Parser::parse_sql(&GenericDialect {}, sql.trim_start_matches('\u{feff}'))?;
+    if simulate {
+        return simulate_batch(&directory, statements, use_indexes);
+    }
     if workbench
         && statements.len() != 1
         && !matches!(statements.first(), Some(Statement::StartTransaction { .. }))
@@ -128,6 +138,43 @@ fn run() -> Result<()> {
         return Err("transaction ended without COMMIT or ROLLBACK; changes discarded".into());
     }
     Ok(())
+}
+
+// Validate the entire batch before opening a snapshot. No commit or autocommit
+// statement can reach the dispatcher, even if a script contains a transaction boundary.
+fn simulate_batch(directory: &Path, statements: Vec<Statement>, use_indexes: bool) -> Result<()> {
+    if statements.is_empty()
+        || !statements.iter().all(|s| {
+            matches!(
+                s,
+                Statement::Query(_)
+                    | Statement::Insert(_)
+                    | Statement::Update { .. }
+                    | Statement::Delete { .. }
+                    | Statement::Savepoint { .. }
+                    | Statement::ReleaseSavepoint { .. }
+                    | Statement::Rollback {
+                        chain: false,
+                        savepoint: Some(_)
+                    }
+                    | Statement::Explain { analyze: true, .. }
+            )
+        })
+    {
+        return Err("simulation accepts SELECT, EXPLAIN ANALYZE, DML and savepoints only".into());
+    }
+    let mut tx = Some(Session::begin(directory, false)?);
+    println!("SIMULATION BEGIN");
+    let result = run_statements(
+        directory,
+        statements,
+        use_indexes,
+        OutputFormat::Text,
+        &mut tx,
+    );
+    drop(tx);
+    println!("SIMULATION ROLLBACK");
+    result
 }
 
 fn run_statements(

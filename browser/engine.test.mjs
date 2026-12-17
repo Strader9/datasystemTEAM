@@ -141,3 +141,26 @@ test('Scale computes targets, simulations and complete withdrawal paths in WASM'
   assert.deepEqual((await rows('WHAT_IF_EACH(g,v,v*id)'))[0], ['b','89','2','178','267','1','0'])
   assert.deepEqual(await rows('STABILITY_PATH(g,v)'), [['1','a','50','50','40','-49','1']])
 })
+
+test('sum provenance, exact adjustments and private simulations in WASM', async () => {
+  const module = await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm', import.meta.url)))
+  const seed = (await runtime(module, [], ['/db'],
+    'CREATE TABLE t(id INT PRIMARY KEY, g INT, v INT); INSERT INTO t VALUES(1,1,7),(2,2,2),(3,2,3);')).run()
+  assert.equal(seed.code, 0, seed.error)
+  async function query(expr) {
+    const r = (await runtime(module,seed.files,['--workbench-json','/db'],'SELECT '+expr+' FROM t;')).run()
+    assert.equal(r.code,0,r.error)
+    return r.lines.slice(2).map(JSON.parse)
+  }
+  assert.deepEqual((await query('TRACE_SUM(g,v,2)'))[0],['1','2','3','3','5','2','3'])
+  const plan = await query('SOLVE_LEAD(g,v,2,2)')
+  assert.deepEqual(plan,await query('SOLVE_SUM(g,v,2,8,2)'))
+  const sql = plan.map(row => 'UPDATE t SET v='+row[4]+' WHERE id='+row[7]+';').join('') +
+    'SELECT SUM(v) AS n FROM t WHERE g=2;'
+  const preview = (await runtime(module,seed.files,['--simulate','/db'],sql)).run()
+  assert.equal(preview.code,0,preview.error)
+  assert.ok(preview.lines.includes('8'))
+  assert.equal(preview.lines.at(-1),'SIMULATION ROLLBACK')
+  assert.equal(preview.files,undefined)
+  assert.deepEqual(await query('SOLVE_LEAD(g,v,2,2)'),plan)
+})

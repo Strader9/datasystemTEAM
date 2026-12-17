@@ -1,5 +1,6 @@
 mod join_order;
 mod scenario;
+mod solve;
 mod stability;
 mod window;
 use crate::aggregate::{GroupState, Groups};
@@ -840,10 +841,25 @@ pub fn execute(
     if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
         && matches!(
             f.name.to_string().to_ascii_uppercase().as_str(),
-            "STABILITY" | "STABILITY_PATH" | "RANK_TARGETS" | "WHAT_IF" | "WHAT_IF_EACH"
+            "STABILITY"
+                | "STABILITY_PATH"
+                | "RANK_TARGETS"
+                | "WHAT_IF"
+                | "WHAT_IF_EACH"
+                | "TRACE_SUM"
+                | "SOLVE_SUM"
+                | "SOLVE_LEAD"
         )
     {
-        return stability::analyze(store, query, &fields, &plan, filter.as_ref(), sink);
+        return stability::analyze(
+            store,
+            query,
+            &fields,
+            &plan,
+            filter.as_ref(),
+            use_indexes,
+            sink,
+        );
     }
 
     let mut windows = Vec::new();
