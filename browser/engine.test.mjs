@@ -71,3 +71,14 @@ test('WASM preserves pinned versions and merges separate primary keys',async()=>
   const result=(await runtime(wasm,second.files,['/db'],'SELECT SUM(v) AS n FROM t;')).run()
   assert.deepEqual(result.lines,['n','20'])
 })
+
+test('browser validates foreign keys and runs indexed analytics',async()=>{
+  const wasm=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const run=async(files,sql)=>(await runtime(wasm,files,['/db'],sql)).run()
+  const seed=await run([],'BEGIN; CREATE TABLE p(id INT PRIMARY KEY); CREATE TABLE c(pid INT REFERENCES p(id)); INSERT INTO p VALUES(1),(2); INSERT INTO c VALUES(2); CREATE INDEX idx ON p(id); ANALYZE TABLE p; COMMIT;')
+  assert.equal(seed.code,0,seed.error)
+  const bad=await run(seed.files,'DELETE FROM p WHERE id=2;')
+  assert.match(bad.error,/23503/)
+  const r=await run(seed.files,'SELECT p.id, c.pid, RANK() OVER(ORDER BY p.id) AS r FROM p LEFT JOIN c ON p.id=c.pid WHERE p.id IN (SELECT id FROM p) ORDER BY r;')
+  assert.deepEqual(r.lines,['p.id\tc.pid\tr','1\tNULL\t1','2\t2\t2'])
+})

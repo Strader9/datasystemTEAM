@@ -213,7 +213,10 @@ fn run_statements(
                     }
                     if !matches!(
                         statement,
-                        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
+                        Statement::Insert(_)
+                            | Statement::Update { .. }
+                            | Statement::Delete(_)
+                            | Statement::Query(_)
                     ) {
                         transaction.store.require_table_validation();
                     }

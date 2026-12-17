@@ -13,13 +13,49 @@ impl Store {
 
     fn images(&self, table: &str, column: usize, keys: &Versions) -> Result<Versions> {
         let mut result: Versions = keys.keys().cloned().map(|k| (k, None)).collect();
-        self.visit_records(table, BTreeMap::new(), None, &mut |pointer, row| {
+        let mut ranges = BTreeMap::new();
+        if keys.len() <= 256 && keys.keys().all(|k| matches!(k, Value::Int(_))) {
+            ranges.insert(
+                column,
+                keys.keys()
+                    .filter_map(|k| {
+                        if let Value::Int(n) = k {
+                            Some((*n, *n))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        self.visit_records(table, ranges, None, &mut |pointer, row| {
             if let Some(slot) = result.get_mut(&row[column]) {
                 *slot = Some((pointer, row));
             }
             Ok(())
         })?;
         Ok(result)
+    }
+
+    pub fn track_read(&self, table: &str, column: usize, key: &Value) -> Result<()> {
+        {
+            let tracking = self.points.borrow();
+            let Some(points) = tracking.as_ref() else {
+                return Ok(());
+            };
+            if let Some((c, seen)) = points.get(table)
+                && *c == column
+                && seen.contains_key(key)
+            {
+                return Ok(());
+            }
+        }
+        if self.rules(table)?.primary.as_deref() != Some(&[column]) {
+            self.require_table_validation();
+            return Ok(());
+        }
+        let mut images = self.images(table, column, &BTreeMap::from([(key.clone(), None)]))?;
+        self.track_point(table, column, key, images.remove(key).flatten())
     }
 
     pub fn track_insert(&self, table: &str, rows: &[Row]) -> Result<()> {

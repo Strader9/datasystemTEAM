@@ -826,6 +826,16 @@ pub fn execute(
         .as_ref()
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
+    match (&plan, &filter) {
+        (
+            Plan::Scan { table, .. },
+            Some(
+                Predicate::Compare(Scalar::Column(c), BinaryOperator::Eq, Scalar::Literal(v))
+                | Predicate::Compare(Scalar::Literal(v), BinaryOperator::Eq, Scalar::Column(c)),
+            ),
+        ) => store.track_read(table, *c, v)?,
+        _ => store.require_table_validation(),
+    }
     if use_indexes && let (Plan::Scan { ranges, .. }, Some(filter)) = (&mut plan, &filter) {
         filter.ranges(ranges);
     }
@@ -919,6 +929,9 @@ pub fn execute(
             .collect::<Result<Vec<_>>>()?,
         _ => return Err("unsupported GROUP BY clause".into()),
     };
+    if !windows.is_empty() && select.having.is_some() {
+        return Err("window functions over grouped output are unsupported".into());
+    }
     let having = select
         .having
         .as_ref()

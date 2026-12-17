@@ -45,4 +45,13 @@ fn outer_join_nulls_subqueries_and_windows() {
         run("SELECT ROW_NUMBER() OVER(ORDER BY v) AS n FROM b LIMIT 1;"),
         "n\n3\n"
     );
+    assert!(
+        !common::execute(
+            &db,
+            "SELECT RANK() OVER(ORDER BY v) AS n FROM b HAVING n > 1;",
+            true
+        )
+        .status
+        .success()
+    );
 }
