@@ -240,6 +240,14 @@ fn run_statements(
                 } else if is_read_only(&statement) {
                     let store = Store::open(directory, true)?;
                     execute(&store, statement, use_indexes, format)?;
+                } else if matches!(
+                    statement,
+                    Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
+                ) {
+                    let status = Transaction::autocommit(directory, |store| {
+                        execute_dml(store, &statement, use_indexes)
+                    })?;
+                    println!("{status}");
                 } else {
                     let transaction = Transaction::begin(directory)?;
                     execute(
@@ -468,6 +476,102 @@ fn is_read_only(statement: &Statement) -> bool {
     }
 }
 
+fn execute_dml(store: &Store, statement: &Statement, use_indexes: bool) -> Result<String> {
+    match statement {
+        Statement::Insert(insert) => {
+            if insert.on.is_some()
+                || insert.returning.is_some()
+                || insert.overwrite
+                || insert.replace_into
+                || insert.or.is_some()
+            {
+                return Err("only INSERT INTO ... VALUES is supported".into());
+            }
+            let name = query::table_name(&insert.table_name)?;
+            let source = insert.source.as_ref().ok_or("INSERT requires VALUES")?;
+            query::plain_query(source)?;
+            let SetExpr::Values(values) = source.body.as_ref() else {
+                return Err("INSERT requires VALUES".into());
+            };
+            let mut rows = values
+                .rows
+                .iter()
+                .map(|row| row.iter().map(query::literal).collect())
+                .collect::<Result<Vec<storage::Row>>>()?;
+            if !insert.columns.is_empty() {
+                let schema = store.schema(&name)?;
+                let names: Vec<_> = insert.columns.iter().map(query::identifier).collect();
+                if names.len() != schema.len() {
+                    return Err("INSERT requires every column exactly once".into());
+                }
+                let order: Vec<_> = schema
+                    .iter()
+                    .map(|column| {
+                        names
+                            .iter()
+                            .position(|name| name == &column.name)
+                            .ok_or_else(|| format!("missing INSERT column: {}", column.name))
+                    })
+                    .collect::<std::result::Result<_, _>>()?;
+                for row in &mut rows {
+                    if row.len() != names.len() {
+                        return Err("INSERT column count mismatch".into());
+                    }
+                    let mut values = std::mem::take(row);
+                    row.extend(
+                        order
+                            .iter()
+                            .map(|&i| std::mem::replace(&mut values[i], storage::Value::Null)),
+                    );
+                }
+            }
+            store.observe(&name, None)?;
+            store.insert(&name, &rows)?;
+            Ok(format!("INSERT {}", rows.len()))
+        }
+        Statement::Update {
+            table,
+            assignments,
+            from,
+            selection,
+            returning,
+            or,
+        } => {
+            if from.is_some() || returning.is_some() || or.is_some() {
+                return Err("only single-table UPDATE is supported".into());
+            }
+            let affected = query::modify(
+                store,
+                table,
+                selection.as_ref(),
+                Some(assignments),
+                use_indexes,
+            )?;
+            Ok(format!("UPDATE {affected}"))
+        }
+        Statement::Delete(delete) => {
+            let FromTable::WithFromKeyword(tables) = &delete.from else {
+                return Err("DELETE requires FROM".into());
+            };
+            let [table] = tables.as_slice() else {
+                return Err("DELETE requires exactly one table".into());
+            };
+            if !delete.tables.is_empty()
+                || delete.using.is_some()
+                || delete.returning.is_some()
+                || !delete.order_by.is_empty()
+                || delete.limit.is_some()
+            {
+                return Err("only single-table DELETE is supported".into());
+            }
+            let affected =
+                query::modify(store, table, delete.selection.as_ref(), None, use_indexes)?;
+            Ok(format!("DELETE {affected}"))
+        }
+        _ => Err("expected a DML statement".into()),
+    }
+}
+
 fn execute(
     store: &Store,
     statement: Statement,
@@ -505,95 +609,8 @@ fn execute(
             store.define_rules(&name, &table)?;
             println!("CREATE TABLE");
         }
-        Statement::Insert(insert) => {
-            if insert.on.is_some()
-                || insert.returning.is_some()
-                || insert.overwrite
-                || insert.replace_into
-                || insert.or.is_some()
-            {
-                return Err("only INSERT INTO ... VALUES is supported".into());
-            }
-            let name = query::table_name(&insert.table_name)?;
-            let source = insert.source.ok_or("INSERT requires VALUES")?;
-            query::plain_query(&source)?;
-            let SetExpr::Values(values) = *source.body else {
-                return Err("INSERT requires VALUES".into());
-            };
-            let mut rows = values
-                .rows
-                .iter()
-                .map(|row| row.iter().map(query::literal).collect())
-                .collect::<Result<Vec<storage::Row>>>()?;
-            if !insert.columns.is_empty() {
-                let schema = store.schema(&name)?;
-                let names: Vec<_> = insert.columns.iter().map(query::identifier).collect();
-                if names.len() != schema.len() {
-                    return Err("INSERT requires every column exactly once".into());
-                }
-                let order: Vec<_> = schema
-                    .iter()
-                    .map(|column| {
-                        names
-                            .iter()
-                            .position(|name| name == &column.name)
-                            .ok_or_else(|| format!("missing INSERT column: {}", column.name))
-                    })
-                    .collect::<std::result::Result<_, _>>()?;
-                for row in &mut rows {
-                    if row.len() != names.len() {
-                        return Err("INSERT column count mismatch".into());
-                    }
-                    let mut values = std::mem::take(row);
-                    row.extend(
-                        order
-                            .iter()
-                            .map(|&i| std::mem::replace(&mut values[i], storage::Value::Null)),
-                    );
-                }
-            }
-            store.observe(&name, None)?;
-            store.insert(&name, &rows)?;
-            println!("INSERT {}", rows.len());
-        }
-        Statement::Update {
-            table,
-            assignments,
-            from,
-            selection,
-            returning,
-            or,
-        } => {
-            if from.is_some() || returning.is_some() || or.is_some() {
-                return Err("only single-table UPDATE is supported".into());
-            }
-            let affected = query::modify(
-                store,
-                &table,
-                selection.as_ref(),
-                Some(&assignments),
-                use_indexes,
-            )?;
-            println!("UPDATE {affected}");
-        }
-        Statement::Delete(delete) => {
-            let FromTable::WithFromKeyword(tables) = delete.from else {
-                return Err("DELETE requires FROM".into());
-            };
-            let [table] = tables.as_slice() else {
-                return Err("DELETE requires exactly one table".into());
-            };
-            if !delete.tables.is_empty()
-                || delete.using.is_some()
-                || delete.returning.is_some()
-                || !delete.order_by.is_empty()
-                || delete.limit.is_some()
-            {
-                return Err("only single-table DELETE is supported".into());
-            }
-            let affected =
-                query::modify(store, table, delete.selection.as_ref(), None, use_indexes)?;
-            println!("DELETE {affected}");
+        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => {
+            println!("{}", execute_dml(store, &statement, use_indexes)?);
         }
         Statement::Analyze {
             table_name,

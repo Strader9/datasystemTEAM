@@ -135,3 +135,37 @@ fn spilled_aggregates_and_sort_agree_with_memory_path() {
         assert_eq!(String::from_utf8(r.stdout).unwrap(), query(&db, sql, true));
     }
 }
+
+#[test]
+fn competing_autocommits_do_not_lose_or_repeat_increments() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    common::query(
+        &db,
+        "CREATE TABLE t(id INT PRIMARY KEY,v INT); INSERT INTO t VALUES(1,0);",
+        true,
+    );
+    let script = tmp.path().join("increment.sql");
+    std::fs::write(&script, "UPDATE t SET v=v+1 WHERE id=1;\n".repeat(3)).unwrap();
+    let workers = (0..6)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
+                .arg(&db)
+                .arg(&script)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        let out = worker.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "UPDATE 1\n".repeat(3)
+        );
+    }
+    assert_eq!(common::query(&db, "SELECT v FROM t;", true), "v\n18\n");
+}

@@ -27,6 +27,15 @@ fn redo_survives_interruption_before_and_after_pointer_switch() {
             format!("n\n{count}\n")
         );
     }
+    run("UPDATE t SET id=id WHERE id=99;");
+    for prefix in [".snapshot-", ".generation-", ".redo-"] {
+        let count = std::fs::read_dir(&db)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .count();
+        assert_eq!(count, usize::from(prefix != ".snapshot-"), "{prefix}");
+    }
     std::fs::remove_file(db.join("current-generation")).unwrap();
     assert_eq!(run("SELECT id FROM t ORDER BY id;"), "id\n1\n2\n3\n");
     assert!(db.join("current-generation").is_file());

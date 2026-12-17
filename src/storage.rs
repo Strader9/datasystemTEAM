@@ -74,16 +74,27 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub fn begin(base: &Path) -> Result<Self> {
-        fs::create_dir_all(base)?;
+    // Only replay self-contained SQL mutations. Never repeat client I/O or
+    // retry an error after the WAL commit point.
+    pub fn autocommit<T>(base: &Path, apply: impl Fn(&Store) -> Result<T>) -> Result<T> {
         #[cfg(not(target_os = "wasi"))]
-        let base = fs::canonicalize(base)?;
-        #[cfg(target_os = "wasi")]
-        let base = base.to_path_buf();
-        let writer = Store::open(&base, false)?;
-        let publication = open_lock(&base.join("publication.lock"))?;
-        #[cfg(not(target_os = "wasi"))]
-        publication.lock()?;
+        {
+            fs::create_dir_all(base)?;
+            for _ in 0..2 {
+                let tx = Self::optimistic(base)?;
+                let result = apply(&tx.store)?;
+                if tx.try_commit()? {
+                    return Ok(result);
+                }
+            }
+        }
+        let tx = Self::begin(base)?;
+        let result = apply(&tx.store)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn reclaim(base: &Path, keep: &Path) -> Result<bool> {
         // Readers hold this shared lock until their snapshot is dropped.
         // Publication is locked here, so no reader can start during cleanup.
         let snapshots = open_lock(&base.join("snapshots.lock"))?;
@@ -103,7 +114,7 @@ impl Transaction {
         let reclaim = true;
         // The pointer is authoritative. Leftover generations were either
         // interrupted before publication or replaced by a later commit.
-        for entry in fs::read_dir(&base)? {
+        for entry in fs::read_dir(base)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && entry.file_name().to_str().is_some_and(|name| {
@@ -114,17 +125,31 @@ impl Transaction {
                                 .is_some_and(|suffix| suffix.len() == 6 && valid_suffix(suffix))
                             && entry.path().join(".reader-snapshot").is_file()
                 })
-                && entry.path() != writer.root
-                && entry.path().parent() == Some(base.as_path())
+                && entry.path() != keep
+                && entry.path().parent() == Some(base)
             {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
         #[cfg(not(target_os = "wasi"))]
         if reclaim {
-            wal::cleanup(&base, &writer.root)?;
+            wal::cleanup(base, keep)?;
         }
         drop(snapshots);
+        Ok(reclaim)
+    }
+
+    pub fn begin(base: &Path) -> Result<Self> {
+        fs::create_dir_all(base)?;
+        #[cfg(not(target_os = "wasi"))]
+        let base = fs::canonicalize(base)?;
+        #[cfg(target_os = "wasi")]
+        let base = base.to_path_buf();
+        let writer = Store::open(&base, false)?;
+        let publication = open_lock(&base.join("publication.lock"))?;
+        #[cfg(not(target_os = "wasi"))]
+        publication.lock()?;
+        Self::reclaim(&base, &writer.root)?;
         drop(publication);
         Self::stage(base, writer, None)
     }
@@ -227,15 +252,15 @@ impl Transaction {
         failpoint("after_publish");
         #[cfg(not(target_os = "wasi"))]
         {
+            if self.preparation.is_some() {
+                drop(self.store);
+            }
             drop(self.preparation);
-            if let Ok(guard) = open_lock(&self.base.join("prepare.lock"))
-                && guard.try_lock().is_ok()
-            {
-                let _ = wal::cleanup(&self.base, &published);
-            } else if let Some(old) = previous
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| generation_name(s))
+            if !Self::reclaim(&self.base, &published).unwrap_or(false)
+                && let Some(old) = previous
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| generation_name(s))
                 && previous != self.base
             {
                 wal::discard(&self.base, old);
