@@ -1,3 +1,4 @@
+mod join_order;
 mod window;
 use crate::aggregate::{GroupState, Groups};
 use crate::storage::{IndexRanges, Kind, Result, Row, Store, Value};
@@ -767,6 +768,10 @@ pub fn execute(
     };
     let mut fields = Vec::new();
     let table = bind_table(store, &source.relation, &mut fields)?;
+    let mut inputs = vec![(table.clone(), fields.len())];
+    let mut edges = Vec::new();
+    let mut reorder =
+        source.joins.len() >= 2 && std::env::var_os("DATASYSTEM_FIXED_JOIN_ORDER").is_none();
     let mut plan = Plan::Scan {
         table,
         ranges: BTreeMap::new(),
@@ -802,7 +807,11 @@ pub fn execute(
         if fields[left].kind != fields[right].kind {
             return Err("JOIN columns must have the same type".into());
         }
+        inputs.push((right_table.clone(), fields.len()));
+        edges.push((left, right));
+        reorder &= !keep_left && !keep_right;
         plan = Plan::Join {
+            right_ranges: IndexRanges::new(),
             left: Box::new(plan),
             right: right_table,
             keys: (left, right - boundary),
@@ -819,6 +828,9 @@ pub fn execute(
         .as_ref()
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
+    if reorder {
+        plan = join_order::optimize(store, &fields, inputs, edges, filter.as_ref(), use_indexes)?;
+    }
     match &plan {
         Plan::Scan { table, .. } => observe_filter(store, table, &filter)?,
         _ => store.require_table_validation(),
@@ -1304,6 +1316,15 @@ impl ResultStream<'_, '_, '_> {
 }
 
 enum Plan {
+    Input {
+        table: String,
+        ranges: IndexRanges,
+    },
+    Ordered {
+        inner: Box<Plan>,
+        layout: Vec<usize>,
+        description: String,
+    },
     Scan {
         table: String,
         ranges: IndexRanges,
@@ -1312,6 +1333,7 @@ enum Plan {
     Join {
         left: Box<Plan>,
         right: String,
+        right_ranges: IndexRanges,
         keys: (usize, usize),
         outer: Option<crate::join::Outer>,
     },
@@ -1319,35 +1341,59 @@ enum Plan {
 
 impl Plan {
     fn run(self, store: &Store, budget: usize, emit: &mut crate::join::Emit<'_>) -> Result<Stats> {
-        let Self::Join {
-            left,
-            right,
-            keys,
-            outer,
-        } = self
-        else {
-            let Self::Scan {
+        let (left, right, keys, outer, right_ranges) = match self {
+            Self::Join {
+                left,
+                right,
+                keys,
+                outer,
+                right_ranges,
+            } => (left, right, keys, outer, right_ranges),
+            Self::Input { table, ranges } => return join_order::scan(store, &table, ranges, emit),
+            Self::Scan {
                 table,
                 ranges,
                 covered,
-            } = self
-            else {
-                unreachable!()
-            };
-            return Ok(Stats::scan(
-                &table,
-                &store.visit(&table, ranges, covered, emit)?,
-            ));
+            } => {
+                return Ok(Stats::scan(
+                    &table,
+                    &store.visit(&table, ranges, covered, emit)?,
+                ));
+            }
+            Self::Ordered {
+                inner,
+                layout,
+                description,
+            } => {
+                let child = inner.run(store, budget, &mut |mut physical| {
+                    let logical = layout
+                        .iter()
+                        .map(|&i| std::mem::replace(&mut physical[i], Value::Null))
+                        .collect();
+                    emit(logical)
+                })?;
+                return Ok(Stats {
+                    detail: description,
+                    children: vec![child],
+                });
+            }
         };
 
         let mut left_stats = None;
         let mut right_stats = None;
         let mut input = 0;
         let mut output = 0;
+        let mut ranges = Some(right_ranges);
         let mut read_right = |emit: &mut crate::join::Emit<'_>| {
-            let stats = store.visit(&right, BTreeMap::new(), None, emit)?;
-            input += stats.rows;
-            right_stats = Some(Stats::scan(&right, &stats));
+            right_stats = Some(join_order::scan(
+                store,
+                &right,
+                ranges.take().expect("right input runs once"),
+                &mut |row| {
+                    input += 1;
+                    emit(row)
+                },
+            )?);
             Ok(())
         };
         let mut left = Some(left);

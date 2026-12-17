@@ -10,6 +10,20 @@ struct Distribution {
 }
 
 impl Store {
+    pub fn join_statistics(&self, table: &str) -> Result<(f64, BTreeMap<usize, Vec<i64>>)> {
+        match fs::read(self.path(table, "stats")) {
+            Ok(bytes) => {
+                let stats: Distribution = serde_json::from_slice(&bytes)?;
+                Ok((stats.rows as f64, stats.samples))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Fallback for an unanalyzed table, in units of 128 rows per page.
+                Ok((self.page_count(table)? as f64 * 128.0, BTreeMap::new()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn analyze(&self, table: &str) -> Result<u64> {
         let columns = self.schema(table)?;
         let mut stats = Distribution {

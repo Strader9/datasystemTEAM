@@ -100,3 +100,13 @@ test('range validation detects phantoms without conflicting on unrelated writes'
   const c=await run(seed.files,'INSERT INTO t VALUES (4,0);')
   assert.match(bad.step('COMMIT;',c.files).lines[0],/40001/)
 })
+
+test('WASM reorders joins without changing logical columns',async()=>{
+  const wasm=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const run=async(files,sql)=>(await runtime(wasm,files,['/db'],sql)).run()
+  const seed=await run([],'BEGIN; CREATE TABLE a(x INT,y INT); CREATE TABLE b(v INT); INSERT INTO a VALUES(1,1),(1,2),(1,3),(1,4); INSERT INTO b VALUES(2); ANALYZE TABLE a; ANALYZE TABLE b; COMMIT;')
+  assert.equal(seed.code,0,seed.error)
+  const sql='SELECT p.y,q.y,r.v FROM a p JOIN a q ON p.x=q.x JOIN b r ON q.y=r.v WHERE p.y>=3 ORDER BY p.y;'
+  assert.deepEqual((await run(seed.files,sql)).lines,['p.y\tq.y\tr.v','3\t2\t2','4\t2\t2'])
+  assert.match((await run(seed.files,'EXPLAIN ANALYZE '+sql)).lines.join(' '),/Join Order method=dp/)
+})
