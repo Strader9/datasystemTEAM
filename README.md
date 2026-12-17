@@ -7,10 +7,9 @@
 
 两个版本分别维护，磁盘格式独立。不要将二者指向同一个数据库目录。Lite 示例库自动重置，命令行指定的数据目录可持久保存。Scale 保留原有数据目录和命令行。可在两个新库分别运行 [同一份示例 SQL](lite/demo.sql)，核对分散查找和分组统计结果。
 
-Windows 构建两个版本并打包可以在根目录依次运行以下命令。需要 Python 3.9+、Git 和 Rust。
+Windows 仅打包 Lite 考核版，在根目录依次运行以下命令。Scale 保持源码开发，不参与打包。需要 Python 3.9+、Git 和 Rust。
 
 ```powershell
-cargo build --release --locked
 cargo build --release --locked --manifest-path lite/Cargo.toml
 python package_editions.py
 ```
