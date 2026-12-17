@@ -156,3 +156,42 @@ fn complementary_torn_pages_rebuild_both_files() {
     assert_eq!(fs::read(live).unwrap(), bytes);
     assert_eq!(fs::read(redo).unwrap(), bytes);
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn preboot_pointer_triggers_scrub_even_with_unchanged_page_metadata() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    query(&db, "CREATE TABLE t(k INT); INSERT INTO t VALUES(7);", true);
+    let ptr = db.join("current-generation");
+    let live = db.join(fs::read_to_string(&ptr).unwrap());
+    let rows = fs::read_dir(&live)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| {
+            p.extension()
+                .is_some_and(|e| e.to_string_lossy().starts_with("rows"))
+                && p.metadata().unwrap().len() > 0
+        })
+        .unwrap();
+    let stamp = fs::metadata(&rows).unwrap().modified().unwrap();
+    let data = fs::read(&rows).unwrap();
+    let mut corrupt = data.clone();
+    corrupt[20] ^= 32;
+    fs::write(&rows, corrupt).unwrap();
+    let set_time = |p: &std::path::Path, t| {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+    set_time(&rows, stamp);
+    set_time(&ptr, std::time::SystemTime::UNIX_EPOCH);
+    assert_eq!(query(&db, "SELECT k FROM t;", true), "k\n7\n");
+    assert_eq!(fs::read(&rows).unwrap(), data);
+    assert!(fs::metadata(ptr).unwrap().modified().unwrap() > std::time::SystemTime::UNIX_EPOCH);
+}

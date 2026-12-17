@@ -355,10 +355,44 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
     Ok(count)
 }
 
+// The pointer is rewritten only after publishing or completing recovery.
+// A pointer predating boot warrants a full scrub even when mtimes match.
+#[cfg(windows)]
+fn uptime() -> Option<std::time::Duration> {
+    // SAFETY: GetTickCount64 takes no arguments and has no preconditions.
+    Some(std::time::Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn uptime() -> Option<std::time::Duration> {
+    let text = fs::read_to_string("/proc/uptime").ok()?;
+    std::time::Duration::try_from_secs_f64(text.split_whitespace().next()?.parse().ok()?).ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn uptime() -> Option<std::time::Duration> {
+    None
+}
+
+fn predates_boot(base: &Path) -> bool {
+    let Some(uptime) = uptime() else {
+        return false;
+    };
+    fs::metadata(base.join("current-generation"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_none_or(|age| age >= uptime.saturating_sub(std::time::Duration::from_secs(1)))
+}
+
 pub(super) fn recover(base: &Path) -> Result<()> {
     if let Some((m, _, degraded)) = inspect(base)? {
         let root = base.join(&m.generation);
-        if degraded
+        let reboot = predates_boot(base);
+        if reboot
+            || degraded
             || !root.is_dir()
             || fs::read(base.join("current-generation")).ok().as_deref()
                 != Some(m.generation.as_bytes())
@@ -366,7 +400,7 @@ pub(super) fn recover(base: &Path) -> Result<()> {
                 .iter()
                 .any(|(name, img)| suspicious(&root.join(name), img))
         {
-            repair(base, false)?;
+            repair(base, reboot)?;
         }
     }
     Ok(())
