@@ -582,6 +582,19 @@ fn execute(
                 query::modify(store, table, delete.selection.as_ref(), None, use_indexes)?;
             println!("DELETE {affected}");
         }
+        Statement::Analyze {
+            table_name,
+            partitions: None,
+            for_columns: false,
+            columns,
+            cache_metadata: false,
+            noscan: false,
+            ..
+        } if columns.is_empty() => {
+            let name = query::table_name(&table_name)?;
+            let n = store.analyze(&name)?;
+            println!("ANALYZE TABLE {name}: rows={n}");
+        }
         Statement::OptimizeTable {
             name,
             on_cluster: None,

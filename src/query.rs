@@ -631,9 +631,12 @@ impl Stats {
         } else {
             "B+ Tree Scan"
         };
+        let estimate = scan.estimate.map_or_else(String::new, |(column, rows)| {
+            format!(" candidate_column={} estimated_rows={rows}", column + 1)
+        });
         Self {
             detail: format!(
-                "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={} decoded_rows={}",
+                "{name} [{table}] rows_out={} data_pages={} index_pages={} index_probes={} decoded_rows={}{estimate}",
                 scan.rows,
                 scan.data_pages,
                 scan.index_pages,

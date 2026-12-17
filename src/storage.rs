@@ -46,6 +46,7 @@ pub struct Column {
     pub kind: Kind,
 }
 
+mod planner;
 mod rules;
 mod session;
 mod versions;
@@ -232,7 +233,7 @@ fn link_selected(source: &Path, destination: &Path, include: impl Fn(&Path) -> b
             && include(Path::new(&name))
             && (matches!(
                 extension,
-                "rules" | "revision" | "schema" | "rows" | "indexes-dirty"
+                "stats" | "rules" | "revision" | "schema" | "rows" | "indexes-dirty"
             ) || segment_start(extension).is_some()
                 || deletion_segment(extension)
                 || extension.starts_with("idx-") && !extension.ends_with("-building"))
@@ -374,6 +375,12 @@ impl Store {
     }
 
     pub fn insert(&self, table: &str, rows: &[Row]) -> Result<()> {
+        // DELETE also calls insert with an empty replacement batch.
+        match fs::remove_file(self.path(table, "stats")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         self.writes.borrow_mut().insert(table.to_owned());
         let schema = self.schema(table)?;
         let pages = encode_pages(rows, &schema)?;
@@ -714,7 +721,8 @@ impl Store {
         } else {
             ranges
         };
-        for (column, bounds) in ranges {
+        let candidates = self.plan_ranges(table, ranges, &mut scan)?;
+        for (column, bounds) in candidates {
             use crate::index::Lookup;
             let coverage = covered.filter(|&(indexed, _)| indexed == column);
             match self.lookup_index(table, column, &file, &bounds, coverage.is_some())? {
@@ -789,6 +797,7 @@ pub struct ScanStats {
     pub index_probes: usize,
     pub index_fallback: bool,
     pub index_only: bool,
+    pub estimate: Option<(usize, u64)>,
 }
 
 fn parse_segment_number(value: &str) -> Option<u64> {
