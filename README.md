@@ -70,15 +70,30 @@ cargo run --release --locked -- data demo.sql
 | 模块 | 已实现 |
 |---|---|
 | SQL | `CREATE TABLE`、多行 `INSERT INTO ... VALUES`、单表 `UPDATE` 和 `DELETE`。列类型支持整数和文本。 |
-| 查询执行 | 顺序扫描、过滤、投影、等值内连接、`GROUP BY`、`COUNT(*)`、整数 `SUM` 和 `ORDER BY ... LIMIT`。高基数聚合和大表连接可以落盘。 |
+| 查询执行 | 顺序扫描、过滤、投影、等值内连接、`DISTINCT`、`LIKE`、`GROUP BY`、`HAVING`、`COUNT(*)`、`COUNT(列)`、整数 `SUM`、`MIN/MAX`、全量排序与分页。连接、聚合和排序可使用临时文件。 |
 | 磁盘存储 | 持久化表目录、4 KiB 数据页和不可变页段。插入追加新页。更新标记旧行并追加新行。删除只写入失效标记。 |
 | 索引 | 单列整数 B+ 树，支持等值、范围和 `IN`。按页合并读取，按行偏移解码，可覆盖查询直接从索引返回结果。 |
-| 事务 | 单语句自动提交、`BEGIN`、`COMMIT`、`ROLLBACK`、并行读快照和串行写事务。 |
+| 事务 | 单语句自动提交、`BEGIN`、`COMMIT`、`ROLLBACK`、并行快照、只读事务、保存点和表级乐观并发控制。 |
 | 维护 | `OPTIMIZE TABLE` 重新打包存活记录、清除失效标记，并按新的行位置重建索引。 |
 
 使用有界堆的 `ORDER BY ... LIMIT` 支持多列排序、输出别名和列序号。可用 `LIMIT 20 OFFSET 20` 读取第二页，也可以单独使用 `OFFSET` 跳过若干行。分页作用于过滤、连接和分组后的结果。若需要在数据不变时稳定翻页，请按能唯一确定行顺序的字段排序，例如 `SELECT id FROM samples ORDER BY id LIMIT 20 OFFSET 20;`（假设 id 唯一）。
 
-当前排序需要 `LIMIT`。排序分页最多保留 `OFFSET + LIMIT` 行候选记录，因此越靠后的页可能占用越多内存。对没有过滤、聚合或排序的单表查询，扫描器读够 `OFFSET + LIMIT` 条存活记录即停止，`LIMIT 0` 跳过数据页。其他分页路径仍消费完整输入。`EXPLAIN ANALYZE` 显示算子实际处理的行数。
+可以单独使用 `ORDER BY`。小分页保留至多 `OFFSET + LIMIT` 行。完整排序或深分页超过排序行数阈值后使用临时文件归并。普通排序支持未投影的列，`DISTINCT` 要求排序键出现在输出中。去重集合目前保存在内存中。对没有过滤、聚合或排序的单表查询，扫描器读够 `OFFSET + LIMIT` 条存活记录即停止，`LIMIT 0` 跳过数据页。其他分页路径仍消费完整输入。`EXPLAIN ANALYZE` 显示算子实际处理的行数。
+
+### 分组查询示例
+
+在运行过 `demo.sql` 的库中查询订单，按客户汇总并筛选至少有两笔订单的客户。示例中客户 1 的订单数为 2，金额合计为 50。
+
+```sql
+SELECT customer_id, COUNT(*) AS n, MIN(amount) AS low,
+       MAX(amount) AS high, SUM(amount) AS total
+FROM orders
+GROUP BY customer_id
+HAVING COUNT(*) >= 2
+ORDER BY total DESC, customer_id;
+```
+
+`SELECT`、过滤条件和 `UPDATE` 右侧支持整数加减乘除和取余。整数除法向零截断，除零与溢出会报错。`LIKE` 支持 `%`、`_` 和单字符 `ESCAPE`。存储列仍限于非空整数和文本，空输入的 `MIN/MAX/SUM` 返回 NULL。暂未提供任意子查询、窗口函数或完整 SQL 标准支持。
 
 ### 查询与写入细节
 
@@ -126,9 +141,27 @@ COMMIT;
 OPTIMIZE TABLE orders;
 ```
 
-在 GUI 中，可以先运行 `BEGIN` 到 `COMMIT` 的整段，再单独运行压缩语句。未提交的修改可用 `ROLLBACK` 放弃。事务执行失败或批次结束时仍未提交，暂存修改会被丢弃。
+在 GUI 中，可以先运行 `BEGIN` 到 `COMMIT` 的整段，再单独运行压缩语句。未提交的修改可用 `ROLLBACK` 放弃。批次报错或结束时尚未提交的修改会被丢弃。交互终端内的错误处理见下文。
 
-写者在独立目录准备新版本，提交时原子切换版本指针。读者持有同一版本的表、目录和索引，写入期间可继续读取。已验证强制结束进程后，重启仍能读取已提交版本。物理断电耐久、逐页日志恢复和多写者同时提交尚未实现。
+### 并发与保存点
+
+显式事务从 `BEGIN` 开始固定快照，支持 `BEGIN READ ONLY`。声明 `REPEATABLE READ` 或 `SERIALIZABLE` 时，均使用同一套保守的表级校验。只读事务提交不会发布新版本。交互终端可逐行执行以下示例。
+
+```sql
+BEGIN;
+UPDATE orders SET amount = amount + 1 WHERE customer_id = 1;
+SAVEPOINT before_delete;
+DELETE FROM orders WHERE amount < 10;
+ROLLBACK TO before_delete;
+RELEASE SAVEPOINT before_delete;
+ROLLBACK;
+```
+
+- 桌面版多个显式事务可同时读写各自的快照。提交时依次获取写锁，核对本事务读过或改过的表版本，再将改动合入最新版本。自动提交写操作仍串行执行。不要用不同版本的程序同时写同一目录。
+- 两个事务写入不同表且没有交叉读依赖时可先后提交。写同一张表的不同记录也可能冲突。若收到 `40001`，旧事务已结束，请从 `BEGIN` 重新读取数据并重做整笔操作。
+- 浏览器版在同一站点、同一库的不同标签页中测试。通过 SQL 终端单独发送 `COMMIT;` 时，可合并互不依赖的表。整批 SQL 和自动提交仍按整库版本校验。新版本启用前先结束旧会话并关闭旧标签页。
+- 交互事务内语句报错后，普通语句和提交都会被拒绝（`25P02`）。执行 `ROLLBACK TO 保存点名` 可恢复到保存点，或直接 `ROLLBACK`。同名保存点优先匹配最近一次，回滚保留目标保存点，释放时删除目标和后续保存点。
+- 桌面版通过原子替换版本指针发布数据。测试覆盖进程中断后的版本选择，未实现逐页 WAL、行级并发写入或物理断电保证。
 
 `OPTIMIZE TABLE` 会报告存活行数、压缩前后数据页数和回收页数。实测从 10,000 行中删除 9,000 行后，数据页从 **71 页压到 8 页**，查询结果保持一致。可手动压缩，也可启动维护进程按阈值触发。旧快照引用的文件会随最后一个引用释放。旧格式迁移前保留在根目录的源文件独立于已发布版本。
 
@@ -138,13 +171,14 @@ OPTIMIZE TABLE orders;
 |---|---:|---|
 | `DATASYSTEM_JOIN_BUDGET_BYTES` | 64 MiB | 右表超过阈值时，使用磁盘分区哈希连接。 |
 | `DATASYSTEM_GROUP_MAX_ACTIVE` | 100,000 | 活跃分组达到上限后，将部分聚合结果写入临时文件并归并。 |
+| `DATASYSTEM_SORT_MAX_ROWS` | 100,000 | 排序单段的最大候选行数。超过后分段归并。 |
 | `DATASYSTEM_GUI_PORT` | 自动分配 | 指定浏览器工作台的本机端口。 |
 
 `EXPLAIN ANALYZE` 会显示落盘算子的 `spill_bytes`。这些参数控制相应算子的策略，实际内存还受记录宽度和查询形态影响。增量索引段可通过重新执行 `CREATE INDEX` 合并，或用 `OPTIMIZE TABLE` 同时整理数据和索引。
 
 ## 代码入口
 
-- [SQL 命令入口](src/main.rs) 和 [查询执行](src/query.rs)
+- [SQL 命令入口](src/main.rs) 、[查询执行](src/query.rs) 和 [事务会话](src/storage/session.rs)
 - [磁盘存储与事务](src/storage.rs) 和 [B+ 树索引](src/index.rs)
 - [分区连接](src/join.rs)、[落盘聚合](src/aggregate.rs) 和 [Top N](src/topn.rs)
 - [浏览器工作台](gui/) 和 [运行示例](demo.sql)
@@ -157,7 +191,7 @@ OPTIMIZE TABLE orders;
 .\launch-terminal.cmd data
 ```
 
-SQL 以分号结束，可以分多行输入。输入 `.tables` 查看数据表，`.help` 查看帮助，`.quit` 退出。事务可以跨多次输入。事务内执行失败或退出终端时，未提交修改会回滚。
+SQL 以分号结束，可以分多行输入。输入 `.tables` 查看数据表，`.help` 查看帮助，`.quit` 退出。事务可以跨多次输入。事务内语句失败后需回滚到保存点或回滚整个事务。退出终端会放弃未提交修改。
 
 如需自动收拢数据段和删除标记，在另一个终端启动维护进程。默认每 30 秒检查一次，单表的数据段与删除标记文件合计达到 64 个时执行压缩。可以用 `DATASYSTEM_MAINTENANCE_SECONDS` 和 `DATASYSTEM_MAINTENANCE_SEGMENTS` 调整。按 Ctrl+C 停止维护。
 

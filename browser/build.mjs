@@ -6,7 +6,7 @@ await mkdir('dist/vendor/wasi',{recursive:true})
 const assets=[]
 async function copy(from,to){await copyFile(from,'dist/'+to);assets.push(to)}
 for(const name of ['app.js','files.js','style.css'])await copy('gui/'+name,name)
-for(const name of ['engine.js','worker.js','transport.js'])await copy('browser/'+name,name)
+for(const name of ['engine.js','commit.js','worker.js','transport.js'])await copy('browser/'+name,name)
 for(const name of await readdir('browser/vendor/wasi'))if(name.endsWith('.js')||name==='LICENSE')await copy('browser/vendor/wasi/'+name,'vendor/wasi/'+name)
 await copy('target/wasm32-wasip1/release/datasystem_team.wasm','engine.wasm')
 const html=(await readFile('gui/index.html','utf8')).replaceAll('数据库目录','浏览器数据库').replace('默认 · data','默认数据库').replace('SQL WORKBENCH','LOCAL WORKBENCH').replaceAll('="/','="./')

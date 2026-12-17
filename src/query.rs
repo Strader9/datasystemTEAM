@@ -6,7 +6,8 @@ use sqlparser::ast::{
     FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query,
     SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 struct Field {
     relation: String,
@@ -18,13 +19,14 @@ struct Field {
 enum Scalar {
     Column(usize),
     Literal(Value),
+    Arithmetic(Box<Self>, BinaryOperator, Box<Self>),
 }
 
 impl Scalar {
     fn kind<'a>(&self, fields: &'a [Field]) -> &'a Kind {
         match self {
             Self::Column(index) => &fields[*index].kind,
-            Self::Literal(Value::Int(_)) => &Kind::Int,
+            Self::Arithmetic(..) | Self::Literal(Value::Int(_)) => &Kind::Int,
             Self::Literal(Value::Text(_)) => &Kind::Text,
             Self::Literal(Value::Null) => unreachable!("NULL is only an aggregate result"),
         }
@@ -33,18 +35,69 @@ impl Scalar {
         match self {
             Self::Column(index) => *index == column,
             Self::Literal(_) => true,
+            Self::Arithmetic(a, _, b) => a.covered_by(column) && b.covered_by(column),
         }
     }
 
-    fn get<'a>(&'a self, row: &'a Row) -> &'a Value {
-        match self {
-            Self::Column(index) => &row[*index],
-            Self::Literal(value) => value,
-        }
+    fn get<'a>(&'a self, row: &'a Row) -> Result<Cow<'a, Value>> {
+        Ok(match self {
+            Self::Column(index) => Cow::Borrowed(&row[*index]),
+            Self::Literal(value) => Cow::Borrowed(value),
+            Self::Arithmetic(left, op, right) => {
+                let (a, b) = (left.get(row)?, right.get(row)?);
+                if matches!(a.as_ref(), Value::Null) || matches!(b.as_ref(), Value::Null) {
+                    return Ok(Cow::Owned(Value::Null));
+                }
+                let (Value::Int(x), Value::Int(y)) = (a.as_ref(), b.as_ref()) else {
+                    return Err("expected integers".into());
+                };
+                use BinaryOperator::*;
+                let n = match op {
+                    Plus => x.checked_add(*y),
+                    Minus => x.checked_sub(*y),
+                    Multiply => x.checked_mul(*y),
+                    Divide | Modulo if *y == 0 => return Err("division by zero".into()),
+                    Divide => x.checked_div(*y),
+                    Modulo => x.checked_rem(*y),
+                    _ => unreachable!(),
+                }
+                .ok_or("integer arithmetic overflow")?;
+                Cow::Owned(Value::Int(n))
+            }
+        })
     }
 }
 
+enum PatternPart {
+    One,
+    Many,
+    Char(char),
+}
+
+// Match Unicode scalar values without expanding % into recursive alternatives.
+fn like(text: &str, pattern: &[PatternPart]) -> bool {
+    let mut states = vec![false; pattern.len() + 1];
+    states[0] = true;
+    for (i, part) in pattern.iter().enumerate() {
+        states[i + 1] = states[i] && matches!(part, PatternPart::Many);
+    }
+    for c in text.chars() {
+        let mut previous = std::mem::replace(&mut states[0], false);
+        for (i, part) in pattern.iter().enumerate() {
+            let next = match part {
+                PatternPart::Many => states[i] || states[i + 1],
+                PatternPart::One => previous,
+                PatternPart::Char(expected) => previous && *expected == c,
+            };
+            previous = std::mem::replace(&mut states[i + 1], next);
+        }
+    }
+    states[pattern.len()]
+}
+
 enum Predicate {
+    Like(Scalar, Vec<PatternPart>, bool),
+    IsNull(Scalar, bool),
     Compare(Scalar, BinaryOperator, Scalar),
     In(Scalar, BTreeSet<Value>, bool),
     And(Box<Self>, Box<Self>),
@@ -55,6 +108,43 @@ impl Predicate {
     fn bind(expr: &Expr, fields: &[Field]) -> Result<Self> {
         match expr {
             Expr::Nested(inner) => Self::bind(inner, fields),
+            Expr::IsNull(e) | Expr::IsNotNull(e) => Ok(Self::IsNull(
+                bind(e, fields)?,
+                matches!(expr, Expr::IsNotNull(_)),
+            )),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                any: false,
+                escape_char,
+            } => {
+                let subject = bind(expr, fields)?;
+                let Value::Text(pattern) = literal(pattern)? else {
+                    return Err("LIKE expects a text pattern".into());
+                };
+                if subject.kind(fields) != &Kind::Text {
+                    return Err("LIKE expects a text column".into());
+                }
+                let escape = match escape_char {
+                    Some(s) if s.chars().count() == 1 => s.chars().next(),
+                    Some(_) => return Err("ESCAPE requires one character".into()),
+                    None => None,
+                };
+                let mut chars = pattern.chars();
+                let mut parts = Vec::new();
+                while let Some(c) = chars.next() {
+                    parts.push(match c {
+                        c if Some(c) == escape => {
+                            PatternPart::Char(chars.next().ok_or("incomplete LIKE escape")?)
+                        }
+                        '%' => PatternPart::Many,
+                        '_' => PatternPart::One,
+                        c => PatternPart::Char(c),
+                    });
+                }
+                Ok(Self::Like(subject, parts, *negated))
+            }
             Expr::Between {
                 expr,
                 negated,
@@ -211,7 +301,9 @@ impl Predicate {
     fn covered_by(&self, column: usize) -> bool {
         match self {
             Self::Compare(a, _, b) => a.covered_by(column) && b.covered_by(column),
-            Self::In(subject, _, _) => subject.covered_by(column),
+            Self::IsNull(subject, _) | Self::Like(subject, _, _) | Self::In(subject, _, _) => {
+                subject.covered_by(column)
+            }
             Self::And(a, b) | Self::Or(a, b) => a.covered_by(column) && b.covered_by(column),
         }
     }
@@ -219,9 +311,18 @@ impl Predicate {
     fn matches(&self, row: &Row) -> Result<bool> {
         use std::cmp::Ordering::{Equal, Greater, Less};
         match self {
+            Self::IsNull(subject, negated) => {
+                Ok(matches!(subject.get(row)?.as_ref(), Value::Null) != *negated)
+            }
+            Self::Like(subject, pattern, negated) => match subject.get(row)?.as_ref() {
+                Value::Text(text) => Ok(like(text, pattern) != *negated),
+                Value::Null => Ok(false),
+                _ => Err("LIKE expects text".into()),
+            },
             Self::Compare(left, op, right) => {
-                let (a, b) = (left.get(row), right.get(row));
-                let order = match (a, b) {
+                let (a, b) = (left.get(row)?, right.get(row)?);
+                let order = match (a.as_ref(), b.as_ref()) {
+                    (Value::Null, _) | (_, Value::Null) => return Ok(false),
                     (Value::Int(a), Value::Int(b)) => a.cmp(b),
                     (Value::Text(a), Value::Text(b)) => a.cmp(b),
                     _ => return Err("comparison operands must have the same type".into()),
@@ -236,7 +337,10 @@ impl Predicate {
                     _ => unreachable!("comparison was validated during binding"),
                 })
             }
-            Self::In(subject, values, negated) => Ok(values.contains(subject.get(row)) != *negated),
+            Self::In(subject, values, negated) => Ok({
+                let v = subject.get(row)?;
+                !matches!(v.as_ref(), Value::Null) && values.contains(v.as_ref()) != *negated
+            }),
             Self::And(a, b) => Ok(a.matches(row)? && b.matches(row)?),
             Self::Or(a, b) => Ok(a.matches(row)? || b.matches(row)?),
         }
@@ -276,6 +380,7 @@ enum Output {
     Scalar(Scalar),
     Count,
     Sum(Scalar),
+    Extreme(Scalar, bool),
 }
 
 pub fn identifier(id: &Ident) -> String {
@@ -311,6 +416,22 @@ pub fn literal(expr: &Expr) -> Result<Value> {
 fn bind(expr: &Expr, fields: &[Field]) -> Result<Scalar> {
     let (relation, name) = match expr {
         Expr::Nested(inner) => return bind(inner, fields),
+        Expr::BinaryOp { left, op, right }
+            if matches!(
+                op,
+                BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+            ) =>
+        {
+            let (a, b) = (bind(left, fields)?, bind(right, fields)?);
+            if a.kind(fields) != &Kind::Int || b.kind(fields) != &Kind::Int {
+                return Err("arithmetic requires integers".into());
+            }
+            return Ok(Scalar::Arithmetic(Box::new(a), op.clone(), Box::new(b)));
+        }
         Expr::Identifier(id) => (None, identifier(id)),
         Expr::CompoundIdentifier(ids) => match ids.as_slice() {
             [relation, name] => (Some(identifier(relation)), identifier(name)),
@@ -401,17 +522,18 @@ pub fn modify(
         }
         matched += 1;
         if let Some(updates) = &updates {
+            // Evaluate against the original row before applying any assignment.
+            let values = updates
+                .iter()
+                .map(|(_, v)| v.get(&row).map(Cow::into_owned))
+                .collect::<Result<Vec<_>>>()?;
             if updates
                 .iter()
-                .all(|(col, expr)| &row[*col] == expr.get(&row))
+                .zip(&values)
+                .all(|((col, _), v)| &row[*col] == v)
             {
                 return Ok(());
             }
-            // Each assignment reads the original row, including column swaps.
-            let values: Vec<_> = updates
-                .iter()
-                .map(|(_, value)| value.get(&row).clone())
-                .collect();
             for ((column, _), value) in updates.iter().zip(values) {
                 row[*column] = value;
             }
@@ -531,10 +653,10 @@ pub fn execute(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err("expected SELECT".into());
     };
-    if select.distinct.is_some()
+    let distinct = matches!(select.distinct, Some(sqlparser::ast::Distinct::Distinct));
+    if select.distinct.is_some() && !distinct
         || select.top.is_some()
         || select.into.is_some()
-        || select.having.is_some()
         || select.qualify.is_some()
         || select.prewhere.is_some()
         || !select.named_window.is_empty()
@@ -600,6 +722,22 @@ pub fn execute(
         let (expr, heading) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, expr.to_string()),
             SelectItem::ExprWithAlias { expr, alias } => (expr, identifier(alias)),
+            SelectItem::QualifiedWildcard(name, options) if options == &Default::default() => {
+                let relation = table_name(name)?;
+                let before = output.len();
+                for (index, field) in fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.relation == relation)
+                {
+                    headings.push(field.name.clone());
+                    output.push(Output::Scalar(Scalar::Column(index)));
+                }
+                if before == output.len() {
+                    return Err(format!("unknown relation: {relation}").into());
+                }
+                continue;
+            }
             SelectItem::Wildcard(options) if options == &Default::default() => {
                 for (index, field) in fields.iter().enumerate() {
                     headings.push(field.name.clone());
@@ -620,8 +758,8 @@ pub fn execute(
         .transpose()?
         .unwrap_or(0);
     let sort_keys = if let Some(order) = &query.order_by {
-        if limit.is_none() || order.interpolate.is_some() || order.exprs.is_empty() {
-            return Err("ORDER BY requires LIMIT and explicit sort keys".into());
+        if order.interpolate.is_some() || order.exprs.is_empty() {
+            return Err("ORDER BY requires explicit sort keys".into());
         }
         order
             .exprs
@@ -632,7 +770,7 @@ pub fn execute(
                 }
                 let ascending = key.asc.unwrap_or(true);
                 Ok(SortKey {
-                    column: order_column(&key.expr, &headings, &output, &fields)?,
+                    column: order_column(&key.expr, &headings, &mut output, &fields, distinct)?,
                     ascending,
                     nulls_first: key.nulls_first.unwrap_or(!ascending),
                 })
@@ -641,10 +779,17 @@ pub fn execute(
     } else {
         Vec::new()
     };
-    let top = limit.filter(|_| !sort_keys.is_empty()).map(|n| {
+    let max_sort_rows =
+        std::env::var("DATASYSTEM_SORT_MAX_ROWS").map_or(Ok(100_000), |n| n.parse::<usize>())?;
+    if max_sort_rows == 0 {
+        return Err("sort row limit must be positive".into());
+    }
+    let top = (!sort_keys.is_empty()).then(|| {
+        let n = limit.unwrap_or(usize::MAX);
         TopN::new(
             &sort_keys,
             if n == 0 { 0 } else { offset.saturating_add(n) },
+            max_sort_rows,
         )
     });
     let group_keys = match &select.group_by {
@@ -654,6 +799,11 @@ pub fn execute(
             .collect::<Result<Vec<_>>>()?,
         _ => return Err("unsupported GROUP BY clause".into()),
     };
+    let having = select
+        .having
+        .as_ref()
+        .map(|expr| bind_having(expr, &fields, &headings, &mut output))
+        .transpose()?;
     if let Plan::Scan {
         ranges, covered, ..
     } = &mut plan
@@ -667,17 +817,21 @@ pub fn execute(
                     .is_none_or(|predicate| predicate.covered_by(column))
                     && group_keys.iter().all(|key| key.covered_by(column))
                     && output.iter().all(|item| match item {
-                        Output::Scalar(expr) | Output::Sum(expr) => expr.covered_by(column),
+                        Output::Scalar(expr) | Output::Sum(expr) | Output::Extreme(expr, _) => {
+                            expr.covered_by(column)
+                        }
                         Output::Count => true,
                     })
             })
             .map(|column| (column, fields.len()));
     }
-    let aggregate =
-        !group_keys.is_empty() || output.iter().any(|item| !matches!(item, Output::Scalar(_)));
+    let aggregate = having.is_some()
+        || !group_keys.is_empty()
+        || output.iter().any(|item| !matches!(item, Output::Scalar(_)));
     if aggregate {
         for item in &output {
-            if let Output::Scalar(expr @ Scalar::Column(_)) = item
+            if let Output::Scalar(expr) = item
+                && !matches!(expr, Scalar::Literal(_))
                 && !group_keys.contains(expr)
             {
                 return Err("selected columns must appear in GROUP BY".into());
@@ -703,6 +857,8 @@ pub fn execute(
     }
     let mut result = ResultStream {
         sink,
+        width: headings.len(),
+        seen: distinct.then(HashSet::new),
         limit,
         top,
         offset,
@@ -720,8 +876,8 @@ pub fn execute(
         if aggregate {
             let key = group_keys
                 .iter()
-                .map(|expr| expr.get(&row).clone())
-                .collect();
+                .map(|expr| expr.get(&row).map(Cow::into_owned))
+                .collect::<Result<Row>>()?;
             groups.entry(key)?.add(&row, &output)?;
         } else if result.wants_row(kept - 1) {
             let projected: Row = output
@@ -730,16 +886,16 @@ pub fn execute(
                     let Output::Scalar(expr) = item else {
                         unreachable!("projection has only scalars")
                     };
-                    expr.get(&row).clone()
+                    expr.get(&row).map(Cow::into_owned)
                 })
-                .collect();
+                .collect::<Result<Row>>()?;
             result.push(projected, kept - 1)?;
         }
         Ok(())
     };
     let mut stats = match (&plan, limit) {
         (Plan::Scan { table, .. }, Some(n))
-            if filter.is_none() && !aggregate && sort_keys.is_empty() =>
+            if filter.is_none() && !aggregate && !distinct && sort_keys.is_empty() =>
         {
             let needed = if n == 0 { 0 } else { offset.saturating_add(n) };
             Stats::scan(table, &store.visit_prefix(table, needed, &mut consume)?)
@@ -768,6 +924,11 @@ pub fn execute(
                         key[index].clone()
                     }
                     Output::Count => Value::Int(group.count),
+                    Output::Extreme(..) => group
+                        .extrema
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .map_or(Value::Null, |(v, _)| v.clone()),
                     Output::Sum(_) if group.count == 0 => Value::Null,
                     Output::Sum(_) => {
                         Value::Int(i64::try_from(group.sums[slot]).map_err(|_| "SUM overflow")?)
@@ -776,6 +937,11 @@ pub fn execute(
                 Ok(value)
             })
             .collect::<Result<Row>>()?;
+        if let Some(filter) = &having
+            && !filter.matches(&row)?
+        {
+            return Ok(());
+        }
         let ordinal = group_ordinal;
         group_ordinal += 1;
         if result.wants_row(ordinal) {
@@ -794,7 +960,10 @@ pub fn execute(
             .detail
             .push_str(&format!(" spill_bytes={spill_bytes}"));
     }
-    result.finish(stats, group_count)
+    if having.is_some() {
+        stats = Stats::operator("Having", group_count, group_ordinal, vec![stats]);
+    }
+    result.finish(stats, group_ordinal)
 }
 
 fn nonnegative_integer(expr: &Expr) -> Result<usize> {
@@ -804,16 +973,73 @@ fn nonnegative_integer(expr: &Expr) -> Result<usize> {
     Ok(text.parse()?)
 }
 
+// Bind HAVING against the grouped row. Aggregates not in SELECT are
+// appended as internal slots and removed before returning the result.
+fn bind_having(
+    expr: &Expr,
+    fields: &[Field],
+    headings: &[String],
+    output: &mut Vec<Output>,
+) -> Result<Predicate> {
+    fn lower(
+        expr: &mut Expr,
+        fields: &[Field],
+        headings: &[String],
+        output: &mut Vec<Output>,
+    ) -> Result<()> {
+        match expr {
+            Expr::Nested(e) => lower(e, fields, headings, output)?,
+            Expr::BinaryOp { left, right, .. } => {
+                lower(left, fields, headings, output)?;
+                lower(right, fields, headings, output)?;
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                for part in [expr, low, high] {
+                    lower(part, fields, headings, output)?;
+                }
+            }
+            Expr::Like { expr, .. }
+            | Expr::IsNull(expr)
+            | Expr::IsNotNull(expr)
+            | Expr::InList { expr, .. } => lower(expr, fields, headings, output)?,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Function(_) => {
+                let slot = order_column(expr, headings, output, fields, false)?;
+                *expr = Expr::Identifier(Ident::new(format!("slot{slot}")));
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut expr = expr.clone();
+    lower(&mut expr, fields, headings, output)?;
+    let grouped = output
+        .iter()
+        .enumerate()
+        .map(|(i, item)| Field {
+            relation: String::new(),
+            name: format!("slot{i}"),
+            kind: match item {
+                Output::Scalar(v) | Output::Extreme(v, _) => v.kind(fields).clone(),
+                _ => Kind::Int,
+            },
+        })
+        .collect::<Vec<_>>();
+    Predicate::bind(&expr, &grouped)
+}
+
 fn order_column(
     expr: &Expr,
     headings: &[String],
-    output: &[Output],
+    output: &mut Vec<Output>,
     fields: &[Field],
+    distinct: bool,
 ) -> Result<usize> {
     if matches!(expr, Expr::Value(SqlValue::Number(_, _))) {
         return nonnegative_integer(expr)?
             .checked_sub(1)
-            .filter(|&index| index < output.len())
+            .filter(|&index| index < headings.len())
             .ok_or_else(|| "ORDER BY position is outside the SELECT list".into());
     }
     if let Expr::Identifier(id) = expr {
@@ -830,13 +1056,19 @@ fn order_column(
         }
     }
     let key = bind_output(expr, fields)?;
-    output
-        .iter()
-        .position(|item| *item == key)
-        .ok_or_else(|| format!("ORDER BY expression must appear in the SELECT list: {expr}").into())
+    if let Some(slot) = output.iter().position(|item| *item == key) {
+        return Ok(slot);
+    }
+    if distinct {
+        return Err("SELECT DISTINCT requires projected sort keys".into());
+    }
+    output.push(key);
+    Ok(output.len() - 1)
 }
 
 struct ResultStream<'a, 'sink, 'keys> {
+    width: usize,
+    seen: Option<HashSet<Row>>,
     sink: Option<&'a mut OutputSink<'sink>>,
     limit: Option<usize>,
     top: Option<TopN<'keys>>,
@@ -845,7 +1077,9 @@ struct ResultStream<'a, 'sink, 'keys> {
 
 impl ResultStream<'_, '_, '_> {
     fn wants_row(&self, ordinal: usize) -> bool {
-        if self.top.is_some() {
+        if self.seen.is_some() {
+            true
+        } else if self.top.is_some() {
             self.limit != Some(0)
         } else {
             self.sink.is_some()
@@ -854,9 +1088,23 @@ impl ResultStream<'_, '_, '_> {
         }
     }
 
-    fn push(&mut self, row: Row, ordinal: usize) -> Result<()> {
+    fn push(&mut self, mut row: Row, mut ordinal: usize) -> Result<()> {
+        if self.top.is_none() {
+            row.truncate(self.width);
+        }
+        if let Some(seen) = &mut self.seen {
+            ordinal = seen.len();
+            if !seen.insert(row[..self.width].to_vec()) {
+                return Ok(());
+            }
+            if self.top.is_none()
+                && (ordinal < self.offset || self.limit.is_some_and(|n| ordinal - self.offset >= n))
+            {
+                return Ok(());
+            }
+        }
         if let Some(top) = &mut self.top {
-            top.push(row, ordinal);
+            top.push(row, ordinal)?;
         } else if let Some(sink) = &mut self.sink {
             sink(QueryOutput::Row(&row))?;
         }
@@ -864,22 +1112,44 @@ impl ResultStream<'_, '_, '_> {
     }
 
     fn finish(mut self, child: Stats, count: usize) -> Result<Stats> {
-        if self.limit.is_none() && self.offset == 0 {
+        let (child, count) = if let Some(seen) = self.seen.take() {
+            (
+                Stats::operator("Distinct", count, seen.len(), vec![child]),
+                seen.len(),
+            )
+        } else {
+            (child, count)
+        };
+        if self.top.is_none() && self.limit.is_none() && self.offset == 0 {
             return Ok(child);
         }
+        let mut spill_bytes = 0;
         let name = if let Some(top) = self.top {
-            for row in top.sorted().skip(self.offset) {
+            spill_bytes = top.finish(self.offset, |mut row| {
+                row.truncate(self.width);
                 if let Some(sink) = &mut self.sink {
                     sink(QueryOutput::Row(&row))?;
                 }
+                Ok(())
+            })?;
+            if spill_bytes > 0 {
+                "External Sort"
+            } else if self.limit.is_some() {
+                "Top N"
+            } else {
+                "Sort"
             }
-            "Top N"
         } else {
             "Limit"
         };
         let remaining = count.saturating_sub(self.offset);
         let returned = self.limit.map_or(remaining, |limit| remaining.min(limit));
         let mut stats = Stats::operator(name, count, returned, vec![child]);
+        if spill_bytes > 0 {
+            stats
+                .detail
+                .push_str(&format!(" spill_bytes={spill_bytes}"));
+        }
         if self.offset > 0 {
             stats.detail.push_str(&format!(" offset={}", self.offset));
         }
@@ -984,12 +1254,17 @@ impl Plan {
 impl GroupState {
     fn add(&mut self, row: &Row, output: &[Output]) -> Result<()> {
         self.count = self.count.checked_add(1).ok_or("COUNT overflow")?;
-        for (sum, item) in self.sums.iter_mut().zip(output) {
+        for (slot, item) in output.iter().enumerate() {
+            if let Output::Extreme(expr, max) = item {
+                self.extreme(slot, expr.get(row)?.into_owned(), *max);
+                continue;
+            }
             if let Output::Sum(expr) = item {
-                let Value::Int(value) = expr.get(row) else {
+                let Value::Int(value) = *expr.get(row)? else {
                     return Err("SUM requires integer values".into());
                 };
-                *sum = sum.checked_add(i128::from(*value)).ok_or("SUM overflow")?;
+                let sum = &mut self.sums[slot];
+                *sum = sum.checked_add(i128::from(value)).ok_or("SUM overflow")?;
             }
         }
         Ok(())
@@ -1013,6 +1288,16 @@ fn bind_output(expr: &Expr, fields: &[Field]) -> Result<Output> {
         ) {
             ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) => {
                 return Ok(Output::Count);
+            }
+            ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
+                // All stored columns are non-nullable. Validate the reference even on empty input.
+                if !matches!(bind(expr, fields)?, Scalar::Column(_) | Scalar::Literal(_)) {
+                    return Err("COUNT expects a column, literal or *".into());
+                }
+                return Ok(Output::Count);
+            }
+            (op @ ("MIN" | "MAX"), [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
+                return Ok(Output::Extreme(bind(expr, fields)?, op == "MAX"));
             }
             ("SUM", [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
                 let value = bind(expr, fields)?;

@@ -26,3 +26,40 @@ test('closing a terminal rolls back and removes the staged generation before rep
   assert.equal((await run(next.session, 'CREATE TABLE saved (id INT);')).output, 'CREATE TABLE')
   await run(next.session, '.quit')
 })
+
+test('independent writers merge, stale reads and overlapping writes abort', {timeout:30000}, async t => {
+  const db=await mkdtemp(join(tmpdir(),'datasystem-writers-'))
+  const sessions=[]
+  t.after(async()=>{
+    await Promise.all(sessions.map(id=>terminal(exe,db,id,'.quit')))
+    await rm(db,{recursive:true,force:true})
+  })
+  const open=async sql=>{
+    const {session,output}=await terminal(exe,db,null,sql)
+    sessions.push(session)
+    assert.doesNotMatch(output,/错误|回滚/)
+    return async stmt=>(await terminal(exe,db,session,stmt)).output
+  }
+  const a=await open('CREATE TABLE a(id INT); CREATE TABLE b(id INT); INSERT INTO a VALUES(1); INSERT INTO b VALUES(2); CREATE INDEX ix ON a(id);')
+  const b=await open('BEGIN; UPDATE b SET id=id+10;')
+  const reader=await open('BEGIN READ ONLY;')
+  assert.equal(await a('BEGIN; UPDATE a SET id=id+10;'),'BEGIN\nUPDATE 1')
+  assert.deepEqual(await Promise.all([a('COMMIT;'),b('COMMIT;')]),['COMMIT','COMMIT'])
+  assert.equal(await reader('SELECT id FROM a; SELECT id FROM b;'),'id\n1\nid\n2')
+  assert.equal(await reader('COMMIT;'),'COMMIT')
+  assert.equal(await reader('SELECT id FROM a WHERE id=11; SELECT id FROM b;'),'id\n11\nid\n12')
+  await Promise.all([a('BEGIN; UPDATE a SET id=id+1;'),b('BEGIN; UPDATE a SET id=id+1;')])
+  const results=await Promise.all([a('COMMIT;'),b('COMMIT;')])
+  assert.equal(results.filter(x=>x==='COMMIT').length,1)
+  assert.equal(results.filter(x=>x.includes('40001')).length,1)
+  assert.equal(await reader('SELECT id FROM a;'),'id\n12')
+  await a('BEGIN; SELECT * FROM b; INSERT INTO a VALUES(99);')
+  await b('UPDATE b SET id=80;')
+  assert.match(await a('COMMIT;'),/40001/)
+  assert.equal(await reader('SELECT id FROM a;'),'id\n12')
+  await a('BEGIN; UPDATE b SET id=id+1; SAVEPOINT safe;')
+  assert.match(await a('UPDATE b SET id=id/0;'),/division by zero/)
+  assert.match(await a('COMMIT;'),/25P02/)
+  assert.equal(await a('ROLLBACK TO safe; COMMIT;'),'ROLLBACK TO\nCOMMIT')
+  assert.equal(await reader('SELECT id FROM b;'),'id\n81')
+})

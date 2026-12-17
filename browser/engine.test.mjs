@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { reconcile } from './commit.js'
 import { runtime } from './engine.js'
 
 test('Rust WASM imports, queries, and isolates transactions', async () => {
@@ -15,4 +16,38 @@ test('Rust WASM imports, queries, and isolates transactions', async () => {
   assert.equal(shell.step('ROLLBACK;').files,undefined)
   const result = (await runtime(module,imported.files,['--workbench-json','/db'],'SELECT * FROM items;')).run()
   assert.deepEqual(result.lines.slice(2).map(JSON.parse), [['1','蓝'],['2','绿']])
+})
+
+test('browser sessions validate dependencies before merging disjoint commits',async()=>{
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const seed=(await runtime(module,[],['/db'],'CREATE TABLE a(id INT); CREATE TABLE b(id INT); INSERT INTO a VALUES(1); INSERT INTO b VALUES(2);')).run()
+  assert.equal(seed.code,0,seed.error)
+  const snapshot={version:1,files:seed.files}
+  async function change(sql){
+    const vm=await runtime(module,seed.files,[])
+    const started=vm.step('BEGIN; '+sql)
+    assert.equal(started.transaction,true,started.lines.join(' '))
+    const r=vm.step('COMMIT;')
+    assert.deepEqual(r.lines,['COMMIT'])
+    assert.ok(r.access)
+    return r
+  }
+  const left=await change('SAVEPOINT s; DELETE FROM a; ROLLBACK TO s; UPDATE a SET id=id+10;')
+  const right=await change('UPDATE b SET id=id+10;')
+  const stale=await change('SELECT * FROM a; DELETE FROM b;')
+  const current={version:2,files:left.files}
+  const files=reconcile(snapshot,current,right.files,right.access)
+  const check=(await runtime(module,files,['/db'],'SELECT * FROM a; SELECT * FROM b;')).run()
+  assert.deepEqual(check.lines,['id','11','id','12'])
+  assert.throws(()=>reconcile(snapshot,current,stale.files,stale.access),/40001/)
+  assert.throws(()=>reconcile(snapshot,current,left.files,left.access),/40001/)
+  assert.throws(()=>reconcile(snapshot,current,right.files),/40001/)
+  const reader=await runtime(module,files,[])
+  const r=reader.step('BEGIN READ ONLY; SELECT DISTINCT id FROM a ORDER BY id; COMMIT;')
+  assert.deepEqual(r.lines,['BEGIN','id','11','COMMIT'])
+  assert.equal(r.files,undefined)
+  const session=await runtime(module,files,[])
+  assert.equal(session.step('BEGIN; SAVEPOINT retry; UPDATE a SET id=id/0;').transaction,true)
+  assert.match(session.step('COMMIT;').lines[0],/25P02/)
+  assert.deepEqual(session.step('ROLLBACK TO retry; SELECT MAX(id) AS n FROM a HAVING COUNT(*)=1; COMMIT;').lines,['ROLLBACK TO','n','11','COMMIT'])
 })

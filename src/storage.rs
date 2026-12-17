@@ -46,7 +46,13 @@ pub struct Column {
     pub kind: Kind,
 }
 
+mod session;
+pub use session::Session;
+
 pub struct Store {
+    reads: std::cell::RefCell<HashSet<String>>,
+    writes: std::cell::RefCell<HashSet<String>>,
+    catalog_read: std::cell::Cell<bool>,
     root: PathBuf,
     _snapshot: Option<tempfile::TempDir>,
     _lock: File,
@@ -116,6 +122,18 @@ impl Transaction {
     }
 
     pub fn commit(self) -> Result<()> {
+        // Never truncate a linked revision file: older snapshots share its inode.
+        for table in self.store.writes.borrow().iter() {
+            let next = self
+                .store
+                .revision(table)?
+                .checked_add(1)
+                .ok_or("table revision overflow")?;
+            let mut version = tempfile::NamedTempFile::new_in(&self.store.root)?;
+            version.write_all(&next.to_le_bytes())?;
+            version.as_file().sync_all()?;
+            version.persist(self.store.path(table, "revision"))?;
+        }
         let mut pointer = tempfile::NamedTempFile::new_in(&self.base)?;
         let name = self
             .staged
@@ -183,6 +201,10 @@ fn current_generation(base: &Path) -> Result<PathBuf> {
 }
 
 fn link_database(source: &Path, destination: &Path) -> Result<()> {
+    link_selected(source, destination, |_| true)
+}
+
+fn link_selected(source: &Path, destination: &Path, include: impl Fn(&Path) -> bool) -> Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -191,7 +213,8 @@ fn link_database(source: &Path, destination: &Path) -> Result<()> {
             .and_then(|value| value.to_str())
             .unwrap_or("");
         if entry.file_type()?.is_file()
-            && (matches!(extension, "schema" | "rows" | "indexes-dirty")
+            && include(Path::new(&name))
+            && (matches!(extension, "revision" | "schema" | "rows" | "indexes-dirty")
                 || segment_start(extension).is_some()
                 || deletion_segment(extension)
                 || extension.starts_with("idx-") && !extension.ends_with("-building"))
@@ -234,6 +257,9 @@ impl Store {
             return Ok(Self {
                 root: current_generation(path)?,
                 _snapshot: None,
+                reads: Default::default(),
+                writes: Default::default(),
+                catalog_read: Default::default(),
                 _lock: lock,
             });
         }
@@ -252,6 +278,9 @@ impl Store {
         Ok(Self {
             root: snapshot.path().to_owned(),
             _snapshot: Some(snapshot),
+            reads: Default::default(),
+            writes: Default::default(),
+            catalog_read: Default::default(),
             _lock: snapshot_lock,
         })
     }
@@ -266,6 +295,7 @@ impl Store {
     }
 
     pub fn tables(&self) -> Result<Vec<String>> {
+        self.catalog_read.set(true);
         let mut tables = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -295,6 +325,7 @@ impl Store {
     }
 
     pub fn create(&self, table: &str, columns: &[Column]) -> Result<()> {
+        self.writes.borrow_mut().insert(table.to_owned());
         let bytes = serde_json::to_vec(columns)?;
         let mut catalog = OpenOptions::new()
             .write(true)
@@ -306,12 +337,14 @@ impl Store {
     }
 
     pub fn schema(&self, table: &str) -> Result<Vec<Column>> {
+        self.reads.borrow_mut().insert(table.to_owned());
         let bytes = fs::read(self.path(table, "schema"))
             .map_err(|error| format!("table {table}: {error}"))?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub fn insert(&self, table: &str, rows: &[Row]) -> Result<()> {
+        self.writes.borrow_mut().insert(table.to_owned());
         let schema = self.schema(table)?;
         let pages = encode_pages(rows, &schema)?;
         if pages.is_empty() {
@@ -341,6 +374,7 @@ impl Store {
     }
 
     pub fn apply_changes(&self, table: &str, deleted: &[u64], replacement: &[Row]) -> Result<()> {
+        self.writes.borrow_mut().insert(table.to_owned());
         self.insert(table, replacement)?;
         let prefix = self.path(table, "deleted-");
         let prefix = prefix.file_name().unwrap();
@@ -392,6 +426,7 @@ impl Store {
     }
 
     pub fn compact(&self, table: &str) -> Result<(usize, u64, u64)> {
+        self.writes.borrow_mut().insert(table.to_owned());
         let schema = self.schema(table)?;
         let indexes = self.indexed_columns(table, &schema)?;
         let mut data = self.table_file(table)?;
@@ -444,6 +479,7 @@ impl Store {
     }
 
     pub fn create_index(&self, table: &str, column: &str) -> Result<()> {
+        self.writes.borrow_mut().insert(table.to_owned());
         let schema = self.schema(table)?;
         let index = schema
             .iter()
@@ -685,11 +721,7 @@ impl Store {
                     }
                     for (id, offsets) in pages {
                         let selected = (!offsets.is_empty()).then_some(&offsets);
-                        for (offset, row) in file.read(id, selected, usize::MAX)? {
-                            scan.rows += 1;
-                            emit(crate::index::record_pointer(id, offset)?, row)?;
-                        }
-                        scan.data_pages += 1;
+                        file.scan_page(id, selected, usize::MAX, &mut scan, emit)?;
                     }
                     return Ok(scan);
                 }
@@ -765,14 +797,27 @@ impl TableFile {
             if scan.rows == limit {
                 break;
             }
-            for (offset, row) in self.read(id, None, limit - scan.rows)? {
-                scan.rows += 1;
-                emit(crate::index::record_pointer(id, offset)?, row)?;
-            }
-            scan.data_pages += 1;
+            self.scan_page(id, None, limit - scan.rows, scan, emit)?;
         }
         Ok(())
     }
+
+    fn scan_page(
+        &mut self,
+        id: u64,
+        offsets: Option<&BTreeMap<usize, i64>>,
+        remaining: usize,
+        scan: &mut ScanStats,
+        emit: &mut dyn FnMut(u64, Row) -> Result<()>,
+    ) -> Result<()> {
+        for (offset, row) in self.read(id, offsets, remaining)? {
+            scan.rows += 1;
+            emit(crate::index::record_pointer(id, offset)?, row)?;
+        }
+        scan.data_pages += 1;
+        Ok(())
+    }
+
     fn add(&mut self, start: u64, path: PathBuf) -> Result<()> {
         let bytes = fs::metadata(&path)?.len();
         if start != self.count || bytes % PAGE_SIZE as u64 != 0 {

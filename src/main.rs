@@ -13,7 +13,7 @@ use std::{
     io::{self, BufRead, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
-use storage::{Column, Kind, Result, Store, Transaction};
+use storage::{Column, Kind, Result, Session, Store, Transaction};
 
 fn main() {
     if let Err(error) = run() {
@@ -106,7 +106,7 @@ fn run() -> Result<()> {
         query::execute(&snapshot, query, false, None)?.print(0);
         return Ok(());
     }
-    let mut transaction: Option<Transaction> = None;
+    let mut transaction: Option<Session> = None;
     run_statements(
         &directory,
         statements,
@@ -125,22 +125,74 @@ fn run_statements(
     statements: Vec<Statement>,
     use_indexes: bool,
     format: OutputFormat,
-    transaction: &mut Option<Transaction>,
+    transaction: &mut Option<Session>,
 ) -> Result<()> {
+    #[cfg(target_os = "wasi")]
+    let single_commit = matches!(statements.as_slice(), [Statement::Commit { chain: false }]);
     for statement in statements {
+        if transaction.as_ref().is_some_and(|tx| tx.failed)
+            && !matches!(statement, Statement::Rollback { chain: false, .. })
+        {
+            return Err("25P02: transaction aborted; ROLLBACK or ROLLBACK TO required".into());
+        }
         match statement {
-            Statement::StartTransaction { modes, .. } if modes.is_empty() => {
+            Statement::StartTransaction {
+                modes,
+                modifier: None,
+                ..
+            } => {
+                use sqlparser::ast::{
+                    TransactionAccessMode::*, TransactionIsolationLevel::*, TransactionMode::*,
+                };
+                let mut access = None;
+                let mut isolation = None;
+                for mode in modes {
+                    match mode {
+                        AccessMode(value) if access.replace(value).is_none() => (),
+                        IsolationLevel(value @ (Serializable | RepeatableRead))
+                            if isolation.replace(value).is_none() => {}
+                        _ => return Err("unsupported or duplicate transaction mode".into()),
+                    }
+                }
                 if transaction.is_some() {
                     return Err("nested transactions are unsupported".into());
                 }
-                *transaction = Some(Transaction::begin(directory)?);
+                *transaction = Some(Session::begin(directory, access == Some(ReadOnly))?);
                 println!("BEGIN");
+            }
+            Statement::Savepoint { name } => {
+                transaction
+                    .as_mut()
+                    .ok_or("SAVEPOINT requires BEGIN")?
+                    .savepoint(query::identifier(&name))?;
+                println!("SAVEPOINT");
+            }
+            Statement::ReleaseSavepoint { name } => {
+                transaction
+                    .as_mut()
+                    .ok_or("RELEASE requires BEGIN")?
+                    .restore(&query::identifier(&name), true)?;
+                println!("RELEASE");
+            }
+            Statement::Rollback {
+                chain: false,
+                savepoint: Some(name),
+            } => {
+                transaction
+                    .as_mut()
+                    .ok_or("ROLLBACK TO requires BEGIN")?
+                    .restore(&query::identifier(&name), false)?;
+                println!("ROLLBACK TO");
             }
             Statement::Commit { chain: false } => {
                 transaction
                     .take()
                     .ok_or("COMMIT requires an active transaction")?
                     .commit()?;
+                #[cfg(target_os = "wasi")]
+                if !single_commit {
+                    let _ = std::fs::remove_file("/access");
+                }
                 println!("COMMIT");
             }
             Statement::Rollback {
@@ -156,6 +208,9 @@ fn run_statements(
             }
             statement => {
                 if let Some(transaction) = transaction.as_ref() {
+                    if transaction.read_only && !is_read_only(&statement) {
+                        return Err("25006: write in read-only transaction".into());
+                    }
                     execute(
                         &transaction.store,
                         statement,
@@ -206,13 +261,13 @@ fn gui_terminal(directory: &Path, use_indexes: bool) -> Result<()> {
 fn terminal_step(
     directory: &Path,
     use_indexes: bool,
-    transaction: &mut Option<Transaction>,
+    transaction: &mut Option<Session>,
     sql: &str,
 ) {
     let result = match sql.trim() {
         ".help" => {
             println!(
-                ".tables   列出数据表\n.help     查看帮助\n支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
+                ".tables   列出数据表\n.help     查看帮助\n支持 BEGIN [READ ONLY]、SAVEPOINT、ROLLBACK TO、RELEASE、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
             );
             Ok(())
         }
@@ -230,8 +285,9 @@ fn terminal_step(
             }),
     };
     if let Err(error) = result {
-        if transaction.take().is_some() {
-            println!("事务已回滚：{error}");
+        if let Some(tx) = transaction.as_mut() {
+            tx.failed = true;
+            println!("事务暂停，请执行 ROLLBACK 或 ROLLBACK TO 保存点：{error}");
         } else {
             println!("错误：{error}");
         }
@@ -241,7 +297,7 @@ fn terminal_step(
 #[cfg(target_os = "wasi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn browser_step() -> u32 {
-    thread_local! { static TX: std::cell::RefCell<Option<Transaction>> = const { std::cell::RefCell::new(None) }; }
+    thread_local! { static TX: std::cell::RefCell<Option<Session>> = const { std::cell::RefCell::new(None) }; }
     TX.with_borrow_mut(|tx| {
         let sql = std::fs::read_to_string("/command").expect("browser command");
         terminal_step(Path::new("/db"), true, tx, &sql);
@@ -250,9 +306,12 @@ pub extern "C" fn browser_step() -> u32 {
     })
 }
 
-fn terminal_tables(directory: &Path, transaction: Option<&Transaction>) -> Result<()> {
+fn terminal_tables(directory: &Path, transaction: Option<&Session>) -> Result<()> {
     let snapshot;
     let store = if let Some(tx) = transaction {
+        if tx.failed {
+            return Err("25P02: ROLLBACK or ROLLBACK TO required".into());
+        }
         &tx.store
     } else {
         snapshot = Store::open(directory, true)?;
@@ -266,7 +325,7 @@ fn terminal_tables(directory: &Path, transaction: Option<&Transaction>) -> Resul
 
 fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
     use sqlparser::tokenizer::{Token, Tokenizer};
-    let mut transaction: Option<Transaction> = None;
+    let mut transaction: Option<Session> = None;
     let mut pending = String::new();
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -289,7 +348,7 @@ fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
                 ".quit" | ".exit" => break,
                 ".help" => {
                     println!(
-                        ".tables   列出数据表\n.quit     退出终端\nSQL 以分号结束。支持 BEGIN、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
+                        ".tables   列出数据表\n.quit     退出终端\nSQL 以分号结束。支持 BEGIN [READ ONLY]、SAVEPOINT、ROLLBACK TO、RELEASE、COMMIT、ROLLBACK、EXPLAIN ANALYZE 和 OPTIMIZE TABLE。"
                     );
                     continue;
                 }
@@ -332,8 +391,9 @@ fn interactive(directory: &Path, use_indexes: bool) -> Result<()> {
             });
         pending.clear();
         if let Err(error) = result {
-            if transaction.take().is_some() {
-                eprintln!("transaction rolled back: {error}");
+            if let Some(tx) = transaction.as_mut() {
+                tx.failed = true;
+                eprintln!("transaction aborted; ROLLBACK or ROLLBACK TO required: {error}");
             } else {
                 eprintln!("error: {error}");
             }

@@ -1,26 +1,10 @@
-use std::process::Command;
+mod common;
 
 #[test]
 fn pagination_applies_to_filtered_sorted_and_grouped_results() {
-    let db = tempfile::tempdir().unwrap();
-    let script = db.path().join("query.sql");
-    let run = |sql: &str| {
-        std::fs::write(&script, sql).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
-            .arg(db.path())
-            .arg(&script)
-            .output()
-            .unwrap()
-    };
-    let query = |sql: &str| {
-        let output = run(sql);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("db");
+    let query = |sql: &str| common::query(&db, sql, true);
     query(
         "CREATE TABLE t (id INT, score INT); INSERT INTO t VALUES (4,3),(2,7),(5,3),(1,7),(3,1); CREATE INDEX by_id ON t(id);",
     );
@@ -53,5 +37,9 @@ fn pagination_applies_to_filtered_sorted_and_grouped_results() {
         query("EXPLAIN ANALYZE SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 4;")
             .contains("Top N rows_in=5 rows_out=1 offset=4")
     );
-    assert!(!run("SELECT id FROM t OFFSET -1;").status.success());
+    assert!(
+        !common::execute(&db, "SELECT id FROM t OFFSET -1;", true)
+            .status
+            .success()
+    );
 }

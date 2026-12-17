@@ -1,3 +1,4 @@
+import {reconcile} from './commit.js'
 import {runtime} from './engine.js'
 const module = fetch(new URL('./engine.wasm',import.meta.url)).then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.compile(bytes))
 const database = new Promise((resolve,reject)=>{
@@ -14,22 +15,25 @@ async function load(name) {
     req.onerror = () => reject(req.error)
   })
 }
-async function save(name, snapshot, files) {
+async function save(name, snapshot, files, access) {
   if (!files) return
   const db = await database
-  await new Promise((resolve,reject)=>{
+  const saved = await new Promise((resolve,reject)=>{
     const tx = db.transaction('databases','readwrite')
     const store = tx.objectStore('databases')
     const read = store.get(name)
+    let next, failure
     read.onsuccess = () => {
-      if ((read.result?.version ?? 0) !== snapshot.version) { tx.abort(); return }
-      store.put({version:snapshot.version+1,files},name)
+      const current = read.result ?? {version:0,files:[]}
+      try {
+        next = {version:current.version+1,files:reconcile(snapshot,current,files,access)}
+        store.put(next,name)
+      } catch (error) { failure=error; tx.abort() }
     }
-    tx.oncomplete = resolve
-    tx.onabort = () => reject(tx.error ?? Error('数据库已在另一个会话中更新，请重新执行。'))
+    tx.oncomplete = () => resolve(next)
+    tx.onabort = () => reject(failure ?? tx.error ?? Error('保存失败，事务未提交。'))
   })
-  snapshot.version++
-  snapshot.files = files
+  Object.assign(snapshot,saved)
 }
 function text(result) {return result.lines.join('\n')}
 function formatted(r) {
@@ -60,7 +64,7 @@ async function dispatch(url, body) {
         terminal.vm=await runtime(wasm,snapshot.files,[])
       }
       const r=terminal.vm.step(q.sql)
-      await save(name,terminal.snapshot,r.files)
+      await save(name,terminal.snapshot,r.files,r.access)
       if (!r.transaction) terminal.vm=null
       return {session:terminal.id,transaction:r.transaction,output:text(r),truncated:r.count>r.lines.length}
     } catch(error) {terminal=null;throw Object.assign(error,{status:410})}

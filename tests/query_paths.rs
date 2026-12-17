@@ -1,24 +1,11 @@
-use std::{fs, process::Command};
+mod common;
+use std::fs;
 
 #[test]
 fn indexed_predicates_pagination_and_mutations_agree() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
-    let file = dir.path().join("input.sql");
-    let run = |sql: &str, indexed: bool| {
-        fs::write(&file, sql).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_datasystem_team"));
-        if !indexed {
-            cmd.arg("--no-index");
-        }
-        let output = cmd.arg(&db).arg(&file).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let run = |sql: &str, indexed: bool| common::query(&db, sql, indexed);
     let values = (1..=10000)
         .map(|id| format!("({},{id})", id % 7))
         .collect::<Vec<_>>()

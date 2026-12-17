@@ -24,7 +24,10 @@ export async function runtime(module, files, args, input = '', upload) {
       files = [...published.contents].map(([name,file])=>[name,file.data])
       previous = pointer
     }
-    const value = {code, lines, count, error:error.trim(), files, transaction}
+    const accessFile = root.dir.contents.get('access')
+    const access = accessFile && JSON.parse(decoder.decode(accessFile.data))
+    root.dir.contents.delete('access')
+    const value = {code, lines, count, error:error.trim(), files, transaction, access}
     lines = []; count = 0; error = ''
     return value
   }

@@ -1,4 +1,4 @@
-use crate::storage::{Result, Row};
+use crate::storage::{Result, Row, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -8,6 +8,7 @@ use tempfile::NamedTempFile;
 pub struct GroupState {
     pub count: i64,
     pub sums: Vec<i128>,
+    pub extrema: Vec<Option<(Value, bool)>>,
 }
 
 impl GroupState {
@@ -15,10 +16,28 @@ impl GroupState {
         Self {
             count: 0,
             sums: vec![0; columns],
+            extrema: Vec::new(),
+        }
+    }
+
+    pub fn extreme(&mut self, slot: usize, value: Value, max: bool) {
+        if self.extrema.len() <= slot {
+            self.extrema.resize(slot + 1, None);
+        }
+        if self.extrema[slot]
+            .as_ref()
+            .is_none_or(|(old, _)| if max { value > *old } else { value < *old })
+        {
+            self.extrema[slot] = Some((value, max));
         }
     }
 
     fn merge(&mut self, other: Self) -> Result<()> {
+        for (slot, item) in other.extrema.into_iter().enumerate() {
+            if let Some((value, max)) = item {
+                self.extreme(slot, value, max);
+            }
+        }
         self.count = self
             .count
             .checked_add(other.count)
