@@ -7,7 +7,8 @@ export function reconcile(snapshot, current, files, access) {
   if (!access || current.version < snapshot.version) conflict()
   const [reads, writes, catalogRead] = access
   const catalog = entries => entries.map(([name]) => name).filter(n => n.endsWith('.schema')).sort().join(',')
-  if (catalogRead && catalog(snapshot.files) !== catalog(current.files)) conflict()
+  if (catalog(snapshot.files) !== catalog(current.files) &&
+      (catalogRead || current.files.some(([name])=>name.endsWith('.rules')))) conflict()
   const before = new Map(snapshot.files)
   const after = new Map(current.files)
   for (const table of new Set([...reads,...writes])) {

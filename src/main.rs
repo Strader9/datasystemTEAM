@@ -217,6 +217,7 @@ fn run_statements(
                         use_indexes,
                         OutputFormat::Text,
                     )?;
+                    transaction.store.validate_rules()?;
                 } else if is_read_only(&statement) {
                     let store = Store::open(directory, true)?;
                     execute(&store, statement, use_indexes, format)?;
@@ -458,15 +459,12 @@ fn execute(
         Statement::CreateTable(table) => {
             let name = query::table_name(&table.name)?;
             let mut columns: Vec<Column> = Vec::new();
-            for column in table.columns {
-                if !column.options.is_empty() {
-                    return Err("column constraints are unsupported".into());
-                }
+            for column in &table.columns {
                 let name = query::identifier(&column.name);
                 if columns.iter().any(|column| column.name == name) {
                     return Err(format!("duplicate column {name}").into());
                 }
-                let kind = match column.data_type {
+                let kind = match &column.data_type {
                     DataType::Int(None) | DataType::Integer(None) | DataType::BigInt(None) => {
                         Kind::Int
                     }
@@ -477,7 +475,6 @@ fn execute(
             }
             if columns.is_empty()
                 || table.query.is_some()
-                || !table.constraints.is_empty()
                 || table.or_replace
                 || table.temporary
                 || table.external
@@ -486,6 +483,7 @@ fn execute(
                 return Err("only plain CREATE TABLE with columns is supported".into());
             }
             store.create(&name, &columns)?;
+            store.define_rules(&name, &table)?;
             println!("CREATE TABLE");
         }
         Statement::Insert(insert) => {

@@ -46,6 +46,7 @@ pub struct Column {
     pub kind: Kind,
 }
 
+mod rules;
 mod session;
 #[cfg(not(target_os = "wasi"))]
 mod wal;
@@ -124,6 +125,7 @@ impl Transaction {
     }
 
     pub fn commit(self) -> Result<()> {
+        self.store.validate_rules()?;
         // Never truncate a linked revision file: older snapshots share its inode.
         for table in self.store.writes.borrow().iter() {
             let next = self
@@ -226,8 +228,10 @@ fn link_selected(source: &Path, destination: &Path, include: impl Fn(&Path) -> b
             .unwrap_or("");
         if entry.file_type()?.is_file()
             && include(Path::new(&name))
-            && (matches!(extension, "revision" | "schema" | "rows" | "indexes-dirty")
-                || segment_start(extension).is_some()
+            && (matches!(
+                extension,
+                "rules" | "revision" | "schema" | "rows" | "indexes-dirty"
+            ) || segment_start(extension).is_some()
                 || deletion_segment(extension)
                 || extension.starts_with("idx-") && !extension.ends_with("-building"))
         {
