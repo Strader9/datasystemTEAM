@@ -7,6 +7,7 @@ use tempfile::NamedTempFile;
 #[derive(Deserialize, Serialize)]
 pub struct GroupState {
     pub count: i64,
+    pub present: Vec<i64>,
     pub sums: Vec<i128>,
     pub extrema: Vec<Option<(Value, bool)>>,
 }
@@ -15,6 +16,7 @@ impl GroupState {
     fn new(columns: usize) -> Self {
         Self {
             count: 0,
+            present: vec![0; columns],
             sums: vec![0; columns],
             extrema: Vec::new(),
         }
@@ -42,6 +44,9 @@ impl GroupState {
             .count
             .checked_add(other.count)
             .ok_or("COUNT overflow")?;
+        for (n, value) in self.present.iter_mut().zip(other.present) {
+            *n = n.checked_add(value).ok_or("COUNT overflow")?;
+        }
         for (sum, value) in self.sums.iter_mut().zip(other.sums) {
             *sum = sum.checked_add(value).ok_or("SUM overflow")?;
         }

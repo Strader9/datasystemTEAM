@@ -1,3 +1,4 @@
+mod window;
 use crate::aggregate::{GroupState, Groups};
 use crate::storage::{IndexRanges, Kind, Result, Row, Store, Value};
 use crate::topn::{SortKey, TopN};
@@ -379,6 +380,7 @@ fn intersect_ranges(ranges: &mut IndexRanges, column: usize, incoming: Vec<(i64,
 enum Output {
     Scalar(Scalar),
     Count,
+    CountValue(Scalar),
     Sum(Scalar),
     Extreme(Scalar, bool),
 }
@@ -664,6 +666,81 @@ pub enum QueryOutput<'a> {
 
 type OutputSink<'a> = dyn FnMut(QueryOutput<'_>) -> Result<()> + 'a;
 
+// Independent subqueries run once against the same snapshot as the outer scan.
+fn bind_where(expr: &Expr, fields: &[Field], store: &Store, indexes: bool) -> Result<Predicate> {
+    let recurse = |e: &Expr| bind_where(e, fields, store, indexes).map(Box::new);
+    match expr {
+        Expr::Nested(e) => bind_where(e, fields, store, indexes),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => Ok(Predicate::And(recurse(left)?, recurse(right)?)),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or,
+            right,
+        } => Ok(Predicate::Or(recurse(left)?, recurse(right)?)),
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => {
+            let subject = bind(expr, fields)?;
+            let mut values = BTreeSet::new();
+            execute(
+                store,
+                subquery,
+                indexes,
+                Some(&mut |out| {
+                    match out {
+                        QueryOutput::Headings(cols) if cols.len() != 1 => {
+                            return Err("IN subquery requires one column".into());
+                        }
+                        QueryOutput::Row(row) => {
+                            if !matches!(
+                                (&row[0], subject.kind(fields)),
+                                (Value::Int(_), Kind::Int)
+                                    | (Value::Text(_), Kind::Text)
+                                    | (Value::Null, _)
+                            ) {
+                                return Err("incompatible IN subquery type".into());
+                            }
+                            values.insert(row[0].clone());
+                        }
+                        _ => (),
+                    }
+                    Ok(())
+                }),
+            )?;
+            if *negated && values.contains(&Value::Null) {
+                values.clear();
+                return Ok(Predicate::In(subject, values, false));
+            }
+            values.remove(&Value::Null);
+            Ok(Predicate::In(subject, values, *negated))
+        }
+        Expr::Exists { subquery, negated } => {
+            let mut found = false;
+            execute(
+                store,
+                subquery,
+                indexes,
+                Some(&mut |out| {
+                    found |= matches!(out, QueryOutput::Row(_));
+                    Ok(())
+                }),
+            )?;
+            Ok(Predicate::Compare(
+                Scalar::Literal(Value::Int(i64::from(found != *negated))),
+                BinaryOperator::Eq,
+                Scalar::Literal(Value::Int(1)),
+            ))
+        }
+        _ => Predicate::bind(expr, fields),
+    }
+}
+
 pub fn execute(
     store: &Store,
     query: &Query,
@@ -700,13 +777,20 @@ pub fn execute(
         covered: None,
     };
     for join in &source.joins {
-        let JoinOperator::Inner(JoinConstraint::On(Expr::BinaryOp {
+        let (constraint, keep_left, keep_right) = match &join.join_operator {
+            JoinOperator::Inner(c) => (c, false, false),
+            JoinOperator::LeftOuter(c) => (c, true, false),
+            JoinOperator::RightOuter(c) => (c, false, true),
+            JoinOperator::FullOuter(c) => (c, true, true),
+            _ => return Err("unsupported join type".into()),
+        };
+        let JoinConstraint::On(Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
-        })) = &join.join_operator
+        }) = constraint
         else {
-            return Err("only INNER JOIN with an equality condition is supported".into());
+            return Err("JOIN requires an equality condition".into());
         };
         let boundary = fields.len();
         let right_table = bind_table(store, &join.relation, &mut fields)?;
@@ -726,17 +810,24 @@ pub fn execute(
             left: Box::new(plan),
             right: right_table,
             keys: (left, right - boundary),
+            outer: (keep_left || keep_right).then_some(crate::join::Outer {
+                left_width: boundary,
+                right_width: fields.len() - boundary,
+                keep_left,
+                keep_right,
+            }),
         };
     }
     let filter = select
         .selection
         .as_ref()
-        .map(|expr| Predicate::bind(expr, &fields))
+        .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
     if use_indexes && let (Plan::Scan { ranges, .. }, Some(filter)) = (&mut plan, &filter) {
         filter.ranges(ranges);
     }
 
+    let mut windows = Vec::new();
     let mut headings = Vec::new();
     let mut output = Vec::new();
     for item in &select.projection {
@@ -769,7 +860,12 @@ pub fn execute(
             _ => return Err(format!("unsupported select item: {item}").into()),
         };
         headings.push(heading);
-        output.push(bind_output(expr, &fields)?);
+        if let Some(window) = window::Window::bind(expr, &fields)? {
+            output.push(Output::Scalar(Scalar::Column(fields.len() + windows.len())));
+            windows.push(window);
+        } else {
+            output.push(bind_output(expr, &fields)?);
+        }
     }
     let limit = query.limit.as_ref().map(nonnegative_integer).transpose()?;
     let offset = query
@@ -838,9 +934,10 @@ pub fn execute(
                     .is_none_or(|predicate| predicate.covered_by(column))
                     && group_keys.iter().all(|key| key.covered_by(column))
                     && output.iter().all(|item| match item {
-                        Output::Scalar(expr) | Output::Sum(expr) | Output::Extreme(expr, _) => {
-                            expr.covered_by(column)
-                        }
+                        Output::Scalar(expr)
+                        | Output::Sum(expr)
+                        | Output::Extreme(expr, _)
+                        | Output::CountValue(expr) => expr.covered_by(column),
                         Output::Count => true,
                     })
             })
@@ -849,6 +946,9 @@ pub fn execute(
     let aggregate = having.is_some()
         || !group_keys.is_empty()
         || output.iter().any(|item| !matches!(item, Output::Scalar(_)));
+    if aggregate && !windows.is_empty() {
+        return Err("window functions over grouped output are unsupported".into());
+    }
     if aggregate {
         for item in &output {
             if let Output::Scalar(expr) = item
@@ -886,6 +986,7 @@ pub fn execute(
     };
     let mut scanned = 0;
     let mut kept = 0;
+    let mut buffered = Vec::new();
     let mut consume = |row: Row| {
         scanned += 1;
         if let Some(filter) = &filter
@@ -900,23 +1001,20 @@ pub fn execute(
                 .map(|expr| expr.get(&row).map(Cow::into_owned))
                 .collect::<Result<Row>>()?;
             groups.entry(key)?.add(&row, &output)?;
+        } else if !windows.is_empty() {
+            buffered.push(row);
         } else if result.wants_row(kept - 1) {
-            let projected: Row = output
-                .iter()
-                .map(|item| {
-                    let Output::Scalar(expr) = item else {
-                        unreachable!("projection has only scalars")
-                    };
-                    expr.get(&row).map(Cow::into_owned)
-                })
-                .collect::<Result<Row>>()?;
-            result.push(projected, kept - 1)?;
+            result.push(project_scalars(&output, &row)?, kept - 1)?;
         }
         Ok(())
     };
     let mut stats = match (&plan, limit) {
         (Plan::Scan { table, .. }, Some(n))
-            if filter.is_none() && !aggregate && !distinct && sort_keys.is_empty() =>
+            if windows.is_empty()
+                && filter.is_none()
+                && !aggregate
+                && !distinct
+                && sort_keys.is_empty() =>
         {
             let needed = if n == 0 { 0 } else { offset.saturating_add(n) };
             Stats::scan(table, &store.visit_prefix(table, needed, &mut consume)?)
@@ -925,6 +1023,17 @@ pub fn execute(
     };
     if filter.is_some() {
         stats = Stats::operator("Filter", scanned, kept, vec![stats]);
+    }
+    if !windows.is_empty() {
+        for w in windows {
+            w.apply(&mut buffered)?;
+        }
+        for (ordinal, row) in buffered.iter().enumerate() {
+            if result.wants_row(ordinal) {
+                result.push(project_scalars(&output, row)?, ordinal)?;
+            }
+        }
+        stats = Stats::operator("Window", kept, kept, vec![stats]);
     }
     if !aggregate {
         return result.finish(Stats::operator("Projection", kept, kept, vec![stats]), kept);
@@ -945,12 +1054,13 @@ pub fn execute(
                         key[index].clone()
                     }
                     Output::Count => Value::Int(group.count),
+                    Output::CountValue(_) => Value::Int(group.present[slot]),
                     Output::Extreme(..) => group
                         .extrema
                         .get(slot)
                         .and_then(Option::as_ref)
                         .map_or(Value::Null, |(v, _)| v.clone()),
-                    Output::Sum(_) if group.count == 0 => Value::Null,
+                    Output::Sum(_) if group.present[slot] == 0 => Value::Null,
                     Output::Sum(_) => {
                         Value::Int(i64::try_from(group.sums[slot]).map_err(|_| "SUM overflow")?)
                     }
@@ -985,6 +1095,18 @@ pub fn execute(
         stats = Stats::operator("Having", group_count, group_ordinal, vec![stats]);
     }
     result.finish(stats, group_ordinal)
+}
+
+fn project_scalars(output: &[Output], row: &Row) -> Result<Row> {
+    output
+        .iter()
+        .map(|item| {
+            let Output::Scalar(expr) = item else {
+                unreachable!("projection has only scalars")
+            };
+            expr.get(row).map(Cow::into_owned)
+        })
+        .collect()
 }
 
 fn nonnegative_integer(expr: &Expr) -> Result<usize> {
@@ -1188,12 +1310,19 @@ enum Plan {
         left: Box<Plan>,
         right: String,
         keys: (usize, usize),
+        outer: Option<crate::join::Outer>,
     },
 }
 
 impl Plan {
     fn run(self, store: &Store, budget: usize, emit: &mut crate::join::Emit<'_>) -> Result<Stats> {
-        let Self::Join { left, right, keys } = self else {
+        let Self::Join {
+            left,
+            right,
+            keys,
+            outer,
+        } = self
+        else {
             let Self::Scan {
                 table,
                 ranges,
@@ -1239,7 +1368,10 @@ impl Plan {
             .page_count(&right)?
             .saturating_mul(crate::storage::PAGE_SIZE as u64)
             > budget as u64;
-        let bytes = if spill {
+        let bytes = if let Some(ref outer) = outer {
+            outer.run(&mut read_right, &mut read_left, keys, &mut count_output)?;
+            0
+        } else if spill {
             crate::join::partitioned(
                 &mut read_right,
                 &mut read_left,
@@ -1256,7 +1388,9 @@ impl Plan {
             right_stats.expect("right side executed"),
         ];
         let mut stats = Stats::operator(
-            if spill {
+            if outer.is_some() {
+                "Outer Hash Join"
+            } else if spill {
                 "Partitioned Hash Join"
             } else {
                 "Hash Join"
@@ -1265,7 +1399,7 @@ impl Plan {
             output,
             children,
         );
-        if spill {
+        if spill && outer.is_none() {
             stats.detail.push_str(&format!(" spill_bytes={bytes}"));
         }
         Ok(stats)
@@ -1276,16 +1410,26 @@ impl GroupState {
     fn add(&mut self, row: &Row, output: &[Output]) -> Result<()> {
         self.count = self.count.checked_add(1).ok_or("COUNT overflow")?;
         for (slot, item) in output.iter().enumerate() {
-            if let Output::Extreme(expr, max) = item {
-                self.extreme(slot, expr.get(row)?.into_owned(), *max);
+            let (Output::Extreme(expr, _) | Output::Sum(expr) | Output::CountValue(expr)) = item
+            else {
+                continue;
+            };
+            let value = expr.get(row)?;
+            if matches!(value.as_ref(), Value::Null) {
                 continue;
             }
-            if let Output::Sum(expr) = item {
-                let Value::Int(value) = *expr.get(row)? else {
-                    return Err("SUM requires integer values".into());
-                };
-                let sum = &mut self.sums[slot];
-                *sum = sum.checked_add(i128::from(value)).ok_or("SUM overflow")?;
+            self.present[slot] += 1;
+            match item {
+                Output::Extreme(_, max) => self.extreme(slot, value.into_owned(), *max),
+                Output::Sum(_) => {
+                    let Value::Int(n) = *value else {
+                        return Err("SUM requires integer values".into());
+                    };
+                    self.sums[slot] = self.sums[slot]
+                        .checked_add(i128::from(n))
+                        .ok_or("SUM overflow")?;
+                }
+                _ => (),
             }
         }
         Ok(())
@@ -1311,11 +1455,7 @@ fn bind_output(expr: &Expr, fields: &[Field]) -> Result<Output> {
                 return Ok(Output::Count);
             }
             ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
-                // All stored columns are non-nullable. Validate the reference even on empty input.
-                if !matches!(bind(expr, fields)?, Scalar::Column(_) | Scalar::Literal(_)) {
-                    return Err("COUNT expects a column, literal or *".into());
-                }
-                return Ok(Output::Count);
+                return Ok(Output::CountValue(bind(expr, fields)?));
             }
             (op @ ("MIN" | "MAX"), [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
                 return Ok(Output::Extreme(bind(expr, fields)?, op == "MAX"));

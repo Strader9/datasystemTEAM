@@ -158,35 +158,39 @@ struct Candidate<'a> {
     keys: &'a [SortKey],
 }
 
+pub fn compare(left: &Row, right: &Row, keys: &[SortKey]) -> Ordering {
+    for key in keys {
+        let a = &left[key.column];
+        let b = &right[key.column];
+        let order = match (a, b) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => {
+                if key.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (_, Value::Null) => {
+                if key.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            _ if key.ascending => a.cmp(b),
+            _ => b.cmp(a),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
 impl Ord for Candidate<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        for key in self.keys {
-            let a = &self.row[key.column];
-            let b = &other.row[key.column];
-            let order = match (a, b) {
-                (Value::Null, Value::Null) => Ordering::Equal,
-                (Value::Null, _) => {
-                    if key.nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (_, Value::Null) => {
-                    if key.nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                _ if key.ascending => a.cmp(b),
-                _ => b.cmp(a),
-            };
-            if order != Ordering::Equal {
-                return order;
-            }
-        }
-        self.ordinal.cmp(&other.ordinal)
+        compare(&self.row, &other.row, self.keys).then_with(|| self.ordinal.cmp(&other.ordinal))
     }
 }
 

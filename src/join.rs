@@ -10,6 +10,60 @@ pub type Emit<'a> = dyn FnMut(Row) -> Result<()> + 'a;
 type Feed<'a> = dyn FnMut(&mut Emit<'_>) -> Result<()> + 'a;
 type Buckets = HashMap<Value, Vec<Row>>;
 
+pub struct Outer {
+    pub left_width: usize,
+    pub right_width: usize,
+    pub keep_left: bool,
+    pub keep_right: bool,
+}
+
+impl Outer {
+    pub fn run(
+        &self,
+        right: &mut Feed<'_>,
+        left: &mut Feed<'_>,
+        keys: (usize, usize),
+        emit: &mut Emit<'_>,
+    ) -> Result<()> {
+        let mut buckets: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut rows = Vec::new();
+        right(&mut |row| {
+            buckets
+                .entry(row[keys.1].clone())
+                .or_default()
+                .push(rows.len());
+            rows.push((row, false));
+            Ok(())
+        })?;
+        left(&mut |mut row| {
+            if row[keys.0] != Value::Null
+                && let Some(ids) = buckets.get(&row[keys.0])
+            {
+                for &id in ids {
+                    rows[id].1 = true;
+                    let mut joined = row.clone();
+                    joined.extend_from_slice(&rows[id].0);
+                    emit(joined)?;
+                }
+            } else if self.keep_left {
+                row.resize(self.left_width + self.right_width, Value::Null);
+                emit(row)?;
+            }
+            Ok(())
+        })?;
+        if self.keep_right {
+            for (row, matched) in rows {
+                if !matched {
+                    let mut joined = vec![Value::Null; self.left_width];
+                    joined.extend(row);
+                    emit(joined)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn in_memory(
     right: &mut Feed<'_>,
     left: &mut Feed<'_>,
