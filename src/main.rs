@@ -157,11 +157,14 @@ fn simulate_batch(directory: &Path, statements: Vec<Statement>, use_indexes: boo
                         chain: false,
                         savepoint: Some(_)
                     }
+                    | Statement::Assert { .. }
                     | Statement::Explain { analyze: true, .. }
             )
         })
     {
-        return Err("simulation accepts SELECT, EXPLAIN ANALYZE, DML and savepoints only".into());
+        return Err(
+            "simulation accepts SELECT, ASSERT, EXPLAIN ANALYZE, DML and savepoints only".into(),
+        );
     }
     let mut tx = Some(Session::begin(directory, false)?);
     println!("SIMULATION BEGIN");
@@ -517,7 +520,7 @@ fn maintenance(directory: &Path) -> Result<()> {
 
 fn is_read_only(statement: &Statement) -> bool {
     match statement {
-        Statement::Query(_) => true,
+        Statement::Query(_) | Statement::Assert { .. } => true,
         Statement::Explain { statement, .. } => matches!(statement.as_ref(), Statement::Query(_)),
         _ => false,
     }
@@ -626,6 +629,21 @@ fn execute(
     format: OutputFormat,
 ) -> Result<()> {
     match statement {
+        Statement::Assert { condition, message } => {
+            let label = match message {
+                None => None,
+                Some(Expr::Value(sqlparser::ast::Value::SingleQuotedString(text))) => Some(text),
+                _ => return Err("ASSERT message must be a string literal".into()),
+            };
+            if !query::assertion::check(store, &condition, use_indexes)? {
+                return Err(format!(
+                    "ASSERT failed: {}",
+                    label.unwrap_or_else(|| condition.to_string())
+                )
+                .into());
+            }
+            println!("ASSERT OK");
+        }
         Statement::CreateTable(table) => {
             let name = query::table_name(&table.name)?;
             let mut columns: Vec<Column> = Vec::new();

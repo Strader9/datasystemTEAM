@@ -1,3 +1,5 @@
+mod analysis;
+pub(crate) mod assertion;
 mod join_order;
 mod scenario;
 mod solve;
@@ -821,6 +823,36 @@ pub fn execute(
         .as_ref()
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
+    if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
+        && matches!(
+            f.name.to_string().to_ascii_uppercase().as_str(),
+            "STABILITY"
+                | "STABILITY_PATH"
+                | "RANK_TARGETS"
+                | "WHAT_IF"
+                | "WHAT_IF_EACH"
+                | "WHAT_IF_NET"
+                | "WHAT_IF_EACH_NET"
+                | "TRACE_SUM"
+                | "SOLVE_SUM"
+                | "SOLVE_LEAD"
+                | "SUM_BOUNDS"
+        )
+    {
+        return stability::analyze(
+            store,
+            query,
+            &fields,
+            analysis::Source {
+                inputs,
+                edges,
+                indexed: use_indexes,
+            },
+            filter.as_ref(),
+            sink,
+        );
+    }
+
     let mut plan = if edges.is_empty() {
         Plan::Scan {
             table,
@@ -836,30 +868,6 @@ pub fn execute(
     }
     if use_indexes && let (Plan::Scan { ranges, .. }, Some(filter)) = (&mut plan, &filter) {
         filter.ranges(ranges);
-    }
-
-    if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
-        && matches!(
-            f.name.to_string().to_ascii_uppercase().as_str(),
-            "STABILITY"
-                | "STABILITY_PATH"
-                | "RANK_TARGETS"
-                | "WHAT_IF"
-                | "WHAT_IF_EACH"
-                | "TRACE_SUM"
-                | "SOLVE_SUM"
-                | "SOLVE_LEAD"
-        )
-    {
-        return stability::analyze(
-            store,
-            query,
-            &fields,
-            &plan,
-            filter.as_ref(),
-            use_indexes,
-            sink,
-        );
     }
 
     let mut windows = Vec::new();

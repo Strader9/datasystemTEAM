@@ -134,7 +134,7 @@ A 组总额 110，B 组 30，差额 80。撤销任意一条最多减少 40，撤
 
 ### 反推排名目标，在改数据之前试算
 
-以下语句可接在上面的 sales_demo 建表和插入语句之后运行。每个函数单独占用 SELECT 列表，支持单表 WHERE，按同一份过滤后的输入计算。前四条查询不要求主键。它们只计算当前快照的结果，不写入表，也不检查假想变更是否满足其他业务约束。
+以下语句可接在上面的 sales_demo 建表和插入语句之后运行。每个函数单独占用 SELECT 列表，按同一份过滤后的输入计算。前四条查询不要求主键。它们只计算当前快照的结果，不写入表，也不检查假想变更是否满足其他业务约束。
 
 ```sql
 SELECT RANK_TARGETS(region, amount, 30) FROM sales_demo;
@@ -153,7 +153,7 @@ SELECT STABILITY_PATH(region, amount) FROM sales_demo;
 
 排名按总额降序，平分时按组键升序展示，名次遵循 RANK 规则（如 1、1、3）。to_match 是达到最高总额的最小增量。to_lead 是独占第一的最小增量，独占第一时为 0，并列第一时为 1。若反超需要超出有符号 64 位整数上限，to_lead 和对应笔数为 NULL。WHAT_IF 系列返回的 to_lead 以模拟后的结果为准。WHAT_IF 的调整组键和增量必须是字面量，未知或重复的调整组、负的模拟总额、负的逐行金额和算术溢出均报错。
 
-模拟查询只扫描一次原表，按旧排名和新排名分别排序。分组和排序可根据 DATASYSTEM_GROUP_MAX_ACTIVE 和 DATASYSTEM_SORT_MAX_ROWS 使用临时文件。构建发布版后运行 `node scale/check-scenarios.mjs`，用逐个尝试增量的办法核对 256 组四方竞争场景。
+模拟查询只执行一次输入计划，按旧排名和新排名分别排序。分组和排序可根据 DATASYSTEM_GROUP_MAX_ACTIVE 和 DATASYSTEM_SORT_MAX_ROWS 使用临时文件。构建发布版后运行 `node scale/check-scenarios.mjs`，用逐个尝试增量的办法核对 256 组四方竞争场景。
 
 ### 追踪贡献、反推调整方案、模拟事务
 
@@ -171,13 +171,50 @@ node scale/check-solve.mjs
 | `SELECT SOLVE_SUM(region, amount, 'A', 85, 15) FROM sales_demo;` | 以 85 为目标，每条记录最多调整 15。把两条金额 40 分别改为 25、30 即可从 110 降至 85。 |
 | `SELECT SOLVE_LEAD(region, amount, 'B', 90) FROM sales_demo;` | 保持其他组不变，给 B 组找到独占第一所需的最小增量。演示中主键 4 从 30 调至 111，增量 81。 |
 
-以上函数单独占用 SELECT 列表，限定带主键的单表，支持复合主键及 WHERE。按原快照筛选，金额为非负整数。溯源只扫描一次，整数分组可走索引。求解只调整现有行，不能改组键或主键。最后一个参数是每行变化量的绝对上限，必须为正整数。增加时按主键顺序分配，减少时优先选可减少金额最大的行，最后一步只调整剩余差额。这样在固定行集合与统一上限下，修改行数最少。已达标仅返回表头，组不存在、无法达到目标或数值越界时报错。
+以上函数单独占用 SELECT 列表，支持 WHERE。这里的示例使用单表和统一正整数调整上限。已达标仅返回表头，组不存在、无法达到目标或数值越界时报错。跨表和带符号的扩展用法见下文。
 
 求解不会执行写入，也不会把唯一键、外键、变更后 WHERE 是否仍成立或并发变化纳入数学模型。可参照 [模拟脚本](scale/simulate.sql) 检验具体写入。示例的 UPDATE 仅对应样例数据。实际操作应根据主键和原值限定目标，重新查询验证。
 
 在本地网页工作台或浏览器版 SQL 编辑器中点击「模拟并回滚」，会模拟整份编辑器内容。Ctrl + Enter 仍为正式执行。浏览器模拟绕过持久化写入。
 
-`--simulate <数据库目录> [SQL 文件]` 可从标准输入读取 SQL。整批语句先通过白名单检查，再在同一个私有事务中运行。允许 SELECT、EXPLAIN ANALYZE、INSERT、UPDATE、DELETE、SAVEPOINT、ROLLBACK TO 和 RELEASE SAVEPOINT。显式 BEGIN、COMMIT、整批 ROLLBACK 和建表等指令会使整批被拒绝。成功或报错都会丢弃私有修改，不发布新数据版本。执行时可能创建临时文件。模拟不检查实际提交时的并发冲突。
+`--simulate <数据库目录> [SQL 文件]` 可从标准输入读取 SQL。整批语句先通过白名单检查，再在同一个私有事务中运行。允许 SELECT、ASSERT、EXPLAIN ANALYZE、INSERT、UPDATE、DELETE、SAVEPOINT、ROLLBACK TO 和 RELEASE SAVEPOINT。显式 BEGIN、COMMIT、整批 ROLLBACK 和建表等指令会使整批被拒绝。成功或报错都会丢弃私有修改，不发布新数据版本。执行时可能创建临时文件。模拟不检查实际提交时的并发冲突。
+
+### 跨表净额、逐行边界和自动验收
+
+在新库中运行 [订单样例](scale/net-orders.sql)，再用 [模拟脚本](scale/net-simulation.sql) 检验求解结果。第一条命令建表并写入样例，第二条命令不提交业务修改。
+
+```powershell
+.\target\release\datasystem_team.exe .\demo-net scale\net-orders.sql
+.\target\release\datasystem_team.exe --simulate .\demo-net scale\net-simulation.sql
+```
+
+```sql
+SELECT SUM_BOUNDS(r.label, i.amount, 'East', i.floor_v, i.ceiling_v)
+FROM items i JOIN orders o ON i.order_id = o.id
+JOIN regions r ON o.region_id = r.id;
+
+SELECT SOLVE_LEAD(r.label, i.amount, 'East', i.floor_v, i.ceiling_v)
+FROM items i JOIN orders o ON i.order_id = o.id
+JOIN regions r ON o.region_id = r.id;
+```
+
+East 的三条记录为 8、−15、2，总额 −5。第三条上下界都为 2，不能改动。其余两条分别可以在 [5,10] 和 [−20,−3] 中取整数。可达总额为 [−13,9]。West 当前为 1。把 East 的第二条记录从 −15 调到 −8 即可独占第一。这里的数值只演示推演，实际退款等历史记录可将上下界都设为原值以锁定。
+
+| 语法 | 适用范围 |
+|---|---|
+| `TRACE_SUM(g,v,key)` | 支持正负贡献。按 SQL 连接结果逐条列出所有来源表的主键。一个原始行匹配多次时，每个匹配组合各计一次。 |
+| `SUM_BOUNDS(g,v,key,lo,hi)` | 返回当前总额、可达的最小和最大 INT 总额、总行数、锁定行数、可上调和可下调行数。最后两项可重叠。 |
+| `SOLVE_SUM(g,v,key,target,lo,hi)` | 目标可为负数。按需要调整的方向计算每行空间，优先用空间最大的记录，同额按主键排列。超出可达区间会报错。 |
+| `SOLVE_LEAD(g,v,key,lo,hi)` | 对比所有其他组的净额，计算独占第一所需的最小目标，再最小化修改行数。 |
+| `RANK_TARGETS(g,v)`、`WHAT_IF_NET(g,v,key,delta,...)`、`WHAT_IF_EACH_NET(g,v,expr)` | 支持负金额和负总额。原有 WHAT_IF 和 WHAT_IF_EACH 保留非负检查。 |
+
+**数据与边界。** 金额和目标使用有符号 64 位整数。涉及小数时请先确定最小单位，例如按分存储。累计和差额用更宽的整数计算，超出 INT 的诊断值按精确十进制文本输出。上下界均为包含端点的最终值，支持整数常量、列和算术表达式，可来自关联表。每条原值必须在自己的区间内。也可用一个上限参数代替 lo、hi，以使用非负金额模式。例如 `SOLVE_SUM(g,v,key,100,budget)` 允许每行按 budget 调整，列值为 0 时锁定。边界与 WHERE 条件都按原快照计算。
+
+**连接规则。** 支持单表、显式 INNER JOIN 和 WHERE。溯源要求每张表有主键。求解和可达区间查询从金额表出发，要求沿每条连接边通过等值条件匹配另一张表的单列主键，防止一条金额被多次调整。金额表本身可以有复合主键，输出的 key 列标识金额表中的记录。拒绝自连接求解，以及修改组键、主键、连接键的方案。外连接和一般多对多求解暂不支持。STABILITY 和 STABILITY_PATH 仍使用单表非负撤销模型。
+
+**自动验收。** 可在命令行或工作台「模拟并回滚」中用 `ASSERT (SELECT SUM(amount) FROM items) = -13 AS 'unexpected total';` 这样的语句核对样例初始值。支持两个标量的比较、EXISTS 和 NOT EXISTS。标量可以是常量或单列子查询，空结果或 NULL 不满足比较，多行或多列会报错。断言失败终止批次。只有模拟模式或显式事务才能避免之前已自动提交的写入留在库中。
+
+**重复验证。** 构建发布版后，用 `node scale/check-bounds.mjs` 将求解结果与穷举合法赋值的最少修改行数对照，再模拟 64 组更新并检查回滚。用 `node scale/benchmark-bounds.mjs` 对比 5 万条明细在内存和落盘时的完整方案。求解器只执行一次连接，暂存金额、主键及边界。纯整数候选记录使用定长格式，带文本主键的记录保留类型标签。最大 k 项的平均调整空间不低于整体平均值，因此按所需差额除以平均空间向上取整即可安全限制候选数。同一台机器上各运行一次，排序阈值 4096 时，优化前后均输出 1598 行，累计临时写入从 5706670 降到 1600000 字节，耗时从 166 降到 60 毫秒。单次计时仅供参考。
 
 ### 分析窗口
 

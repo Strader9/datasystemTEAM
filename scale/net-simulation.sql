@@ -1,0 +1,11 @@
+SAVEPOINT baseline;
+ASSERT (SELECT SUM(i.amount) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id WHERE r.label='East') = -5 AS 'unexpected starting total';
+SELECT TRACE_SUM(r.label,i.amount,'East') FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id;
+SELECT SUM_BOUNDS(r.label,i.amount,'East',i.floor_v,i.ceiling_v) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id;
+SELECT SOLVE_LEAD(r.label,i.amount,'East',i.floor_v,i.ceiling_v) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id;
+UPDATE items SET amount=-8 WHERE id=2 AND amount=-15;
+ASSERT (SELECT SUM(i.amount) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id WHERE r.label='East') > (SELECT SUM(i.amount) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id WHERE r.label='West');
+ASSERT NOT EXISTS (SELECT id FROM items WHERE amount<floor_v OR amount>ceiling_v);
+SELECT RANK_TARGETS(r.label,i.amount) FROM items i JOIN orders o ON i.order_id=o.id JOIN regions r ON o.region_id=r.id;
+ROLLBACK TO baseline;
+ASSERT (SELECT amount FROM items WHERE id=2) = -15;

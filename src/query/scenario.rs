@@ -1,3 +1,4 @@
+use super::analysis::wide;
 use super::*;
 
 pub(super) enum Scenario {
@@ -80,6 +81,7 @@ impl Scenario {
         kept: usize,
         children: Vec<Stats>,
         max_rows: usize,
+        signed: bool,
     ) -> Result<Stats> {
         use Value::Int;
         let keys = [
@@ -96,22 +98,24 @@ impl Scenario {
         ];
         let mut baseline = TopN::new(&keys, usize::MAX, max_rows);
         let mut ordinal = 0;
-        let mut highest = 0;
+        let mut highest = i64::MIN;
         let mut leaders = 0usize;
         let (count, mut spill) = groups.finish(|mut key, state| {
             let group = key.pop().unwrap();
             let total = i64::try_from(state.sums[0]).map_err(|_| "group SUM overflow")?;
-            let delta = match &mut self {
-                Self::Targets(_) => 0,
+            let after = match &mut self {
+                Self::Targets(_) => total,
                 Self::Reprice(_) => {
-                    i64::try_from(state.sums[1]).map_err(|_| "WHAT_IF_EACH SUM overflow")? - total
+                    i64::try_from(state.sums[1]).map_err(|_| "WHAT_IF_EACH SUM overflow")?
                 }
-                Self::Simulate(changes) => changes.remove(&group).unwrap_or(0),
+                Self::Simulate(changes) => total
+                    .checked_add(changes.remove(&group).unwrap_or(0))
+                    .ok_or("WHAT_IF total overflow")?,
             };
-            let after = total
-                .checked_add(delta)
-                .filter(|&v| v >= 0)
-                .ok_or("WHAT_IF total outside nonnegative INT range")?;
+            if !signed && after < 0 {
+                return Err("negative simulation total: use WHAT_IF_NET".into());
+            }
+            let delta = i128::from(after) - i128::from(total);
             if after > highest {
                 highest = after;
                 leaders = 0;
@@ -119,7 +123,7 @@ impl Scenario {
             if after == highest {
                 leaders += 1;
             }
-            baseline.push(vec![Int(total), group, Int(delta), Int(after)], ordinal)?;
+            baseline.push(vec![Int(total), group, wide(delta), Int(after)], ordinal)?;
             ordinal += 1;
             Ok(())
         })?;
@@ -130,11 +134,13 @@ impl Scenario {
         }
 
         // A total of i64::MAX cannot be overtaken in the storage domain.
-        let need = |total: i64| -> Option<i64> {
+        let need = |total: i64| -> Option<i128> {
             if highest == total && leaders == 1 {
                 Some(0)
             } else {
-                highest.checked_add(1).map(|v| v - total)
+                highest
+                    .checked_add(1)
+                    .map(|v| i128::from(v) - i128::from(total))
             }
         };
         let mut rank = Ranking::default();
@@ -156,18 +162,19 @@ impl Scenario {
                 spill += baseline.finish(0, |row| {
                     let Int(total) = row[0] else { unreachable!() };
                     let lead = need(total);
-                    let additions = cap
-                        .zip(lead)
-                        .map(|(cap, n)| n / cap + i64::from(n % cap != 0));
+                    let additions = cap.zip(lead).map(|(cap, n)| {
+                        let cap = i128::from(cap);
+                        n / cap + i128::from(n % cap != 0)
+                    });
                     let pos = rank.next(total);
                     if let Some(out) = &mut sink {
                         out(QueryOutput::Row(&[
                             row[1].clone(),
                             Int(total),
                             Int(pos),
-                            Int(highest - total),
-                            lead.map_or(Value::Null, Int),
-                            additions.map_or(Value::Null, Int),
+                            wide(i128::from(highest) - i128::from(total)),
+                            lead.map_or(Value::Null, wide),
+                            additions.map_or(Value::Null, wide),
                         ]))?;
                     }
                     Ok(())
@@ -212,7 +219,7 @@ impl Scenario {
                             row[2].clone(),
                             Int(total),
                             Int(pos),
-                            need(total).map_or(Value::Null, Int),
+                            need(total).map_or(Value::Null, wide),
                         ]))?;
                     }
                     Ok(())

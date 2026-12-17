@@ -1,30 +1,144 @@
+use super::analysis::{Source, wide};
 use super::*;
 use Value::Int;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 
 enum Goal {
     Trace,
     Total(i64),
     Lead,
+    Range,
+}
+enum Bounds {
+    Trace,
+    Cap(Scalar),
+    Interval(Scalar, Scalar),
+}
+fn expression(a: &FunctionArg) -> Result<&Expr> {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a else {
+        return Err("expected positional argument".into());
+    };
+    Ok(e)
+}
+fn scalar(a: &FunctionArg, fields: &[Field]) -> Result<Scalar> {
+    let e = bind(expression(a)?, fields)?;
+    if e.kind(fields) != &Kind::Int {
+        return Err("expected integer bound".into());
+    }
+    Ok(e)
+}
+fn integer(v: &Value) -> Result<i64> {
+    if let Int(n) = v {
+        Ok(*n)
+    } else {
+        Err("expected integer".into())
+    }
+}
+impl Bounds {
+    fn limits(&self, row: &Row, n: i64) -> Result<(i64, i64)> {
+        let (lo, hi) = match self {
+            Self::Trace => (n, n),
+            Self::Cap(expr) => {
+                let cap = integer(expr.get(row)?.as_ref())?;
+                if cap < 0 || n < 0 {
+                    return Err(
+                        "use explicit lower and upper bounds for signed contributions".into(),
+                    );
+                }
+                (n.saturating_sub(cap).max(0), n.saturating_add(cap))
+            }
+            Self::Interval(low, high) => (
+                integer(low.get(row)?.as_ref())?,
+                integer(high.get(row)?.as_ref())?,
+            ),
+        };
+        if lo > n || hi < n {
+            return Err("each original amount must lie within its bounds".into());
+        }
+        Ok((lo, hi))
+    }
+}
+
+// Keep just the editable values, limits and keys. Replay them once the
+// direction is known without repeating a join or rereading the source table.
+#[derive(Default)]
+struct Candidates {
+    memory: Vec<Row>,
+    int_width: Option<usize>,
+    rows: usize,
+    file: Option<BufWriter<std::fs::File>>,
+}
+impl Candidates {
+    fn push(&mut self, row: Row, limit: usize) -> Result<()> {
+        if self.rows == 0 && row.iter().all(|v| matches!(v, Int(_))) {
+            self.int_width = Some(row.len())
+        }
+        self.rows += 1;
+        if self.file.is_none() && self.memory.len() == limit {
+            let mut writer = BufWriter::new(tempfile::tempfile()?);
+            for item in std::mem::take(&mut self.memory) {
+                Self::write(&mut writer, item, self.int_width)?;
+            }
+            self.file = Some(writer);
+        }
+        if let Some(file) = &mut self.file {
+            Self::write(file, row, self.int_width)?
+        } else {
+            self.memory.push(row)
+        }
+        Ok(())
+    }
+    fn write(file: &mut impl Write, row: Row, width: Option<usize>) -> Result<()> {
+        // A fixed-width row has only integer primary keys. Mixed/text keys
+        // retain their type tags and escaping via the existing JSON codec.
+        if let Some(width) = width {
+            debug_assert_eq!(row.len(), width);
+            for v in row {
+                file.write_all(&integer(&v)?.to_le_bytes())?;
+            }
+            return Ok(());
+        }
+        serde_json::to_writer(&mut *file, &row)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    }
+    fn replay(self, mut accept: impl FnMut(Row) -> Result<()>) -> Result<u64> {
+        if let Some(mut writer) = self.file {
+            writer.flush()?;
+            let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+            let bytes = file.metadata()?.len();
+            file.rewind()?;
+            let mut reader = BufReader::new(file);
+            if let Some(width) = self.int_width {
+                for _ in 0..self.rows {
+                    let mut row = Vec::with_capacity(width);
+                    for _ in 0..width {
+                        let mut buf = [0; 8];
+                        reader.read_exact(&mut buf)?;
+                        row.push(Int(i64::from_le_bytes(buf)));
+                    }
+                    accept(row)?;
+                }
+            } else {
+                for line in reader.lines() {
+                    accept(serde_json::from_str(&line?)?)?;
+                }
+            }
+            Ok(bytes)
+        } else {
+            for row in self.memory {
+                accept(row)?
+            }
+            Ok(0)
+        }
+    }
 }
 pub(super) struct Request {
     group: usize,
     amount: usize,
     selected: Value,
     goal: Goal,
-    cap: i64,
-    indexed: bool,
-}
-fn arg(a: &FunctionArg) -> Result<Value> {
-    let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a else {
-        return Err("expected literal".into());
-    };
-    literal(e)
-}
-fn nonnegative(a: &FunctionArg) -> Result<i64> {
-    match arg(a)? {
-        Int(v) if v >= 0 => Ok(v),
-        _ => Err("expected nonnegative integer".into()),
-    }
+    bounds: Bounds,
 }
 impl Request {
     pub(super) fn bind(
@@ -33,78 +147,64 @@ impl Request {
         group: usize,
         amount: usize,
         fields: &[Field],
-        indexed: bool,
     ) -> Result<Option<Self>> {
-        let (key, goal, cap) = match (name, args) {
-            ("TRACE_SUM", [key]) => (key, Goal::Trace, 1),
-            ("SOLVE_SUM", [key, total, cap]) => {
-                (key, Goal::Total(nonnegative(total)?), nonnegative(cap)?)
-            }
-            ("SOLVE_LEAD", [key, cap]) => (key, Goal::Lead, nonnegative(cap)?),
-            ("TRACE_SUM" | "SOLVE_SUM" | "SOLVE_LEAD", _) => {
-                return Err("invalid arguments for sum analysis".into());
+        let (key, goal, limits) = match (name, args) {
+            ("TRACE_SUM", [key]) => (key, Goal::Trace, &args[1..]),
+            ("SOLVE_SUM", [key, total, rest @ ..]) => (
+                key,
+                Goal::Total(integer(&literal(expression(total)?)?)?),
+                rest,
+            ),
+            ("SUM_BOUNDS", [key, rest @ ..]) => (key, Goal::Range, rest),
+            ("SOLVE_LEAD", [key, rest @ ..]) => (key, Goal::Lead, rest),
+            ("TRACE_SUM" | "SOLVE_SUM" | "SOLVE_LEAD" | "SUM_BOUNDS", _) => {
+                return Err("invalid sum analysis arguments".into());
             }
             _ => return Ok(None),
         };
-        let selected = arg(key)?;
+        let bounds = match limits {
+            [] if matches!(goal, Goal::Trace) => Bounds::Trace,
+            [cap] => {
+                let expr = scalar(cap, fields)?;
+                if matches!(expr,Scalar::Literal(Int(n)) if n<=0) {
+                    return Err("constant cap must be positive".into());
+                }
+                Bounds::Cap(expr)
+            }
+            [low, high] => Bounds::Interval(scalar(low, fields)?, scalar(high, fields)?),
+            _ => return Err("expected adjustment cap or lower and upper bounds".into()),
+        };
+        let selected = literal(expression(key)?)?;
         if !matches!(
             (&selected, &fields[group].kind),
             (Int(_), Kind::Int) | (Value::Text(_), Kind::Text)
         ) {
             return Err("group key type mismatch".into());
         }
-        if cap == 0 {
-            return Err("per-row adjustment limit must be positive".into());
-        }
         Ok(Some(Self {
             group,
             amount,
             selected,
             goal,
-            cap,
-            indexed,
+            bounds,
         }))
     }
-
     pub(super) fn run(
         self,
         store: &Store,
         fields: &[Field],
-        plan: &Plan,
+        source: Source,
         filter: Option<&Predicate>,
         mut sink: Option<&mut OutputSink<'_>>,
         limits: (usize, usize),
     ) -> Result<Stats> {
-        let Plan::Scan { table, ranges, .. } = plan else {
-            return Err("expected one table".into());
-        };
-        let primary = store
-            .primary_columns(table)?
-            .ok_or("sum analysis requires a primary key")?;
+        let (group_limit, sort_limit) = limits;
         let trace = matches!(self.goal, Goal::Trace);
         let lead = matches!(self.goal, Goal::Lead);
+        let joined = !source.edges.is_empty();
+        let primary = source.keys(store, self.amount, trace)?;
         if !trace && (self.amount == self.group || primary.contains(&self.amount)) {
             return Err("cannot adjust the group or primary key".into());
-        }
-        let (group_limit, sort_limit) = limits;
-        let mut rivals = Groups::new(group_limit, 1);
-        let mut total = 0i64;
-        let mut reducible = 0i64;
-        let mut count = 0usize;
-        let mut seen = 0;
-        let mut children = Vec::new();
-        let matches = |row: &Row| -> Result<bool> {
-            match filter {
-                Some(p) => p.matches(row),
-                None => Ok(true),
-            }
-        };
-        // Only SOLVE_LEAD needs to see the other groups. Respect --no-index.
-        let mut selected_ranges = ranges.clone();
-        if self.indexed
-            && let Int(key) = self.selected
-        {
-            intersect_ranges(&mut selected_ranges, self.group, vec![(key, key)]);
         }
         let keys: Vec<_> = (0..=primary.len())
             .map(|column| SortKey {
@@ -113,57 +213,81 @@ impl Request {
                 nulls_first: false,
             })
             .collect();
-        let candidate = |row: &Row| {
-            std::iter::once(row[self.amount].clone())
-                .chain(primary.iter().map(|&i| row[i].clone()))
-                .collect::<Row>()
-        };
         let mut trace_rows = TopN::new(&keys, usize::MAX, sort_limit);
-        let initial = if lead {
-            ranges.clone()
-        } else {
-            selected_ranges.clone()
-        };
-        let scan = store.visit(table, initial, None, &mut |row| {
-            if !lead && row[self.group] != self.selected {
-                return Ok(());
-            }
-            if !matches(&row)? {
-                return Ok(());
-            }
+        let mut candidates = Candidates::default();
+        let mut rivals = Groups::new(group_limit, 1);
+        let (mut sum, mut lower, mut upper) = (0i128, 0i128, 0i128);
+        let mut count = 0;
+        let (mut can_raise, mut can_lower) = (0usize, 0usize);
+        let mut locked = 0usize;
+        let mut seen = 0;
+        let selected = (!lead).then_some((self.group, &self.selected));
+        let scan = source.scan(store, fields, filter, selected, &mut |row| {
             seen += 1;
-            let Int(n) = row[self.amount] else {
-                unreachable!()
-            };
-            if row[self.group] == self.selected {
-                if n < 0 {
-                    return Err("negative contribution".into());
-                }
-                total = total.checked_add(n).ok_or("SUM overflow")?;
-                reducible += n.min(self.cap);
-                if trace {
-                    trace_rows.push(candidate(&row), count)?;
-                }
-                count += 1;
-            } else if lead {
-                if n < 0 {
-                    return Err("negative rival contribution".into());
-                }
+            let n = integer(&row[self.amount])?;
+            if row[self.group] != self.selected {
                 rivals.entry(vec![row[self.group].clone()])?.sums[0] += i128::from(n);
+                return Ok(());
+            }
+            let (lo, hi) = self.bounds.limits(&row, n)?;
+            sum += i128::from(n);
+            lower += i128::from(lo);
+            upper += i128::from(hi);
+            can_raise += usize::from(n < hi);
+            can_lower += usize::from(n > lo);
+            count += 1;
+            locked += usize::from(lo == hi);
+            if matches!(self.goal, Goal::Range) || (!trace && lo == hi) {
+                return Ok(());
+            }
+            let mut item = vec![Int(n)];
+            item.extend(primary.iter().map(|&i| row[i].clone()));
+            if trace {
+                trace_rows.push(item, count - 1)?
+            } else {
+                item.extend([Int(lo), Int(hi)]);
+                candidates.push(item, sort_limit)?;
             }
             Ok(())
         })?;
-        children.push(Stats::scan(table, &scan));
         if count == 0 {
             return Err("group absent from filtered input".into());
         }
+        let total = i64::try_from(sum).map_err(|_| "SUM overflow")?;
         let mut highest = None;
         let (_, mut spill) = rivals.finish(|_, s| {
-            let amount = i64::try_from(s.sums[0]).map_err(|_| "rival SUM overflow")?;
-            highest = Some(highest.map_or(amount, |v: i64| v.max(amount)));
+            let n = i64::try_from(s.sums[0]).map_err(|_| "rival SUM overflow")?;
+            highest = Some(highest.map_or(n, |v: i64| v.max(n)));
             Ok(())
         })?;
         let target = match self.goal {
+            Goal::Range => {
+                if let Some(out) = &mut sink {
+                    let names = [
+                        "group_key",
+                        "total",
+                        "min_total",
+                        "max_total",
+                        "row_count",
+                        "locked",
+                        "can_raise",
+                        "can_lower",
+                    ]
+                    .map(String::from);
+                    out(QueryOutput::Headings(&names))?;
+                    out(QueryOutput::Row(&[
+                        self.selected,
+                        Int(total),
+                        wide(lower.max(i128::from(i64::MIN))),
+                        wide(upper.min(i128::from(i64::MAX))),
+                        Int(count.try_into()?),
+                        Int(locked.try_into()?),
+                        Int(can_raise.try_into()?),
+                        Int(can_lower.try_into()?),
+                    ]))?;
+                }
+                return Ok(Stats::operator("SumBounds", seen, 1, vec![scan]));
+            }
             Goal::Trace => total,
             Goal::Total(t) => t,
             Goal::Lead => match highest {
@@ -171,10 +295,14 @@ impl Request {
                 None => total,
             },
         };
-        let diff = target - total;
-        if -diff > reducible || i128::from(diff) > count as i128 * i128::from(self.cap) {
-            return Err("target unreachable within per-row adjustment limit".into());
+        let goal = i128::from(target);
+        if !(lower..=upper).contains(&goal) {
+            return Err(format!(
+                "target {target} unreachable within row bounds [{lower}, {upper}]"
+            )
+            .into());
         }
+        let diff = goal - sum;
         let mut names = if trace {
             vec![
                 "position",
@@ -198,62 +326,89 @@ impl Request {
         .into_iter()
         .map(String::from)
         .collect::<Vec<_>>();
-        names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
+        names.extend(primary.iter().map(|&i| {
+            if joined {
+                format!("key_{}_{}", fields[i].relation, fields[i].name)
+            } else {
+                format!("key_{}", fields[i].name)
+            }
+        }));
+        if diff == 0
+            && let Some(writer) = &mut candidates.file
+        {
+            writer.flush()?;
+            spill += writer.get_ref().metadata()?.len();
+        }
+        let mut steps = 0i64;
         if let Some(out) = &mut sink {
             out(QueryOutput::Headings(&names))?;
         }
-        let mut steps = 0i64;
         if trace || diff != 0 {
-            // Reductions use the largest capacities first. For increases every
-            // row can supply the cap up to the remaining target, so use key order.
             let sort = if trace {
                 trace_rows
             } else {
-                let required = if diff > 0 {
-                    usize::try_from((diff - 1) / self.cap + 1)?
+                // The largest k capacities have at least the overall average.
+                // For feasible targets, ceil(|gap| * n / total_capacity) candidates
+                // suffice. A 64-bit gap times a row count fits in u128.
+                let (available, n) = if diff > 0 {
+                    (upper.abs_diff(sum), can_raise)
                 } else {
-                    usize::try_from(-diff).unwrap_or(usize::MAX).min(count)
+                    (sum.abs_diff(lower), can_lower)
                 };
-                let mut sorted = TopN::new(&keys[usize::from(diff > 0)..], required, sort_limit);
+                let required =
+                    usize::try_from((diff.unsigned_abs() * n as u128).div_ceil(available))?;
+                let mut sorted = TopN::new(&keys, required, sort_limit);
                 let mut ordinal = 0;
-                let scan = store.visit(table, selected_ranges, None, &mut |row| {
-                    if row[self.group] != self.selected || !matches(&row)? {
-                        return Ok(());
+                spill += candidates.replay(|mut item| {
+                    let hi = integer(&item.pop().unwrap())?;
+                    let lo = integer(&item.pop().unwrap())?;
+                    let old = integer(&item[0])?;
+                    let capacity = if diff > 0 {
+                        i128::from(hi) - i128::from(old)
+                    } else {
+                        i128::from(old) - i128::from(lo)
+                    };
+                    if capacity > 0 {
+                        // Bias a full unsigned 64-bit range into signed sort order.
+                        item[0] = Int((capacity + i128::from(i64::MIN)) as i64);
+                        item.push(Int(old));
+                        sorted.push(item, ordinal)?;
+                        ordinal += 1;
                     }
-                    sorted.push(candidate(&row), ordinal)?;
-                    ordinal += 1;
                     Ok(())
                 })?;
-                children.push(Stats::scan(table, &scan));
                 sorted
             };
-            let mut running = if trace { 0 } else { total };
-            spill += sort.finish(0, |row| {
-                if !trace && running == target {
+            let mut running = if trace { 0 } else { sum };
+            spill += sort.finish(0, |mut row| {
+                if !trace && running == goal {
                     return Ok(());
                 }
-                let Int(old) = row[0] else { unreachable!() };
                 steps += 1;
                 let mut result = if trace {
-                    running += old;
+                    let old = integer(&row[0])?;
+                    running += i128::from(old);
                     vec![
                         Int(steps),
                         self.selected.clone(),
                         Int(old),
-                        Int(running),
+                        wide(running),
                         Int(total),
-                        Int(total - old),
+                        wide(sum - i128::from(old)),
                     ]
                 } else {
-                    let delta = (target - running).clamp(-self.cap.min(old), self.cap);
+                    let old = integer(&row.pop().unwrap())?;
+                    let capacity = i128::from(integer(&row[0])?) - i128::from(i64::MIN);
+                    let delta = (goal - running).clamp(-capacity, capacity);
                     running += delta;
+                    let new = i64::try_from(i128::from(old) + delta)?;
                     vec![
                         Int(steps),
                         self.selected.clone(),
                         Int(old),
-                        Int(delta),
-                        Int(old + delta),
-                        Int(running),
+                        wide(delta),
+                        Int(new),
+                        wide(running),
                         Int(target),
                     ]
                 };
@@ -263,11 +418,12 @@ impl Request {
                 }
                 Ok(())
             })?;
-            if running != target {
+            if running != goal {
                 return Err("inconsistent adjustment total".into());
             }
         }
         let op = match self.goal {
+            Goal::Range => unreachable!(),
             Goal::Trace => "TraceSum",
             Goal::Lead => "SolveLead",
             Goal::Total(_) => "SolveSum",
@@ -276,7 +432,7 @@ impl Request {
             &format!("{op} spill_bytes={spill}"),
             seen,
             steps as usize,
-            children,
+            vec![scan],
         ))
     }
 }

@@ -38,9 +38,8 @@ pub(super) fn analyze(
     store: &Store,
     query: &Query,
     fields: &[Field],
-    plan: &Plan,
+    source: analysis::Source,
     filter: Option<&Predicate>,
-    indexed: bool,
     mut sink: Option<&mut OutputSink<'_>>,
 ) -> Result<Stats> {
     let SetExpr::Select(s) = query.body.as_ref() else {
@@ -51,9 +50,6 @@ pub(super) fn analyze(
     };
     let name = f.name.to_string().to_ascii_uppercase();
     let path = name == "STABILITY_PATH";
-    let Plan::Scan { table, ranges, .. } = plan else {
-        return Err("ranking analysis requires one table".into());
-    };
     let usage = "expected one standalone ranking function with group and amount columns, optionally filtered by WHERE";
     if s.distinct.is_some()
         || s.having.is_some()
@@ -95,28 +91,32 @@ pub(super) fn analyze(
     if group_limit == 0 || max_rows == 0 {
         return Err("group and sort limits must be positive".into());
     }
-    if let Some(request) =
-        solve::Request::bind(&name, &args.args[2..], group, amount, fields, indexed)?
-    {
-        return request.run(store, fields, plan, filter, sink, (group_limit, max_rows));
+    if let Some(request) = solve::Request::bind(&name, &args.args[2..], group, amount, fields)? {
+        return request.run(store, fields, source, filter, sink, (group_limit, max_rows));
     }
-    let scenario = scenario::Scenario::bind(&name, &args.args[2..], &fields[group].kind, fields)?;
+    let signed = name.ends_with("_NET") || name == "RANK_TARGETS";
+    let scenario = scenario::Scenario::bind(
+        name.trim_end_matches("_NET"),
+        &args.args[2..],
+        &fields[group].kind,
+        fields,
+    )?;
     let replacement = match &scenario {
         Some(scenario::Scenario::Reprice(e)) => Some(e),
         _ => None,
     };
     let mut totals = Groups::new(group_limit, 1 + usize::from(replacement.is_some()));
     let mut kept = 0;
-    let scan = store.visit(table, ranges.clone(), None, &mut |row| {
-        if let Some(p) = filter
-            && !p.matches(&row)?
-        {
-            return Ok(());
-        }
+    let table = source.inputs[0].0.clone();
+    let indexed = source.indexed;
+    if scenario.is_none() && !source.edges.is_empty() {
+        return Err("withdrawal analysis requires a single table".into());
+    }
+    let scan = source.scan(store, fields, filter, None, &mut |row| {
         let Value::Int(n) = row[amount] else {
             unreachable!()
         };
-        if n < 0 {
+        if !signed && n < 0 {
             return Err("ranking analysis requires nonnegative amounts".into());
         }
         let sums = &mut totals.entry(vec![row[group].clone()])?.sums;
@@ -125,7 +125,7 @@ pub(super) fn analyze(
             let Value::Int(new) = *expr.get(&row)? else {
                 return Err("expected integer replacement".into());
             };
-            if new < 0 {
+            if !signed && new < 0 {
                 return Err("negative WHAT_IF_EACH replacement".into());
             }
             sums[1] += i128::from(new);
@@ -133,9 +133,14 @@ pub(super) fn analyze(
         kept += 1;
         Ok(())
     })?;
-    let mut children = vec![Stats::scan(table, &scan)];
+    let mut children = vec![scan];
     if let Some(scenario) = scenario {
-        return scenario.run(totals, sink, kept, children, max_rows);
+        return scenario.run(totals, sink, kept, children, max_rows, signed);
+    }
+    let table = table.as_str();
+    let mut ranges = IndexRanges::new();
+    if indexed && let Some(p) = filter {
+        p.ranges(&mut ranges);
     }
     let primary = store
         .primary_columns(table)?
