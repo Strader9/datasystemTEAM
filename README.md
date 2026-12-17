@@ -1,4 +1,23 @@
-# DataSystem TEAM · Scale
+# DataSystem TEAM
+
+| 版本 | 使用场景 | 启动方式 |
+|---|---|---|
+| [Lite 考核版](lite/README.md) | 独立 Rust 工程，3 个内核源文件，演示磁盘页、页剪枝、哈希连接和聚合 | 进入 lite，构建后运行 `demo.cmd` 或 `start.cmd` |
+| Scale 大规模版 | 本仓库根工程，完整 SQL 工作台、事务恢复、B+ 树和外部算子 | 根目录构建后运行 `launch-nexus.cmd`，或用 `launch-terminal.cmd` |
+
+两个版本分别维护，磁盘格式独立。不要将二者指向同一个数据库目录。Lite 示例库自动重置，命令行指定的数据目录可持久保存。Scale 保留原有数据目录和命令行。可在两个新库分别运行 [同一份示例 SQL](lite/demo.sql)，核对分散查找和分组统计结果。
+
+Windows 构建两个版本并打包可以在根目录依次运行以下命令。需要 Python 3.9+、Git 和 Rust。
+
+```powershell
+cargo build --release --locked
+cargo build --release --locked --manifest-path lite/Cargo.toml
+python package_editions.py
+```
+
+输出到 `editions-out`。提交源代码用 Lite-source，演示用 Lite-windows。源码包不含程序、构建目录和生成的测试数据。下文专门介绍 Scale。
+
+## Scale 大规模版
 
 用 Rust 实现的磁盘型关系数据库原型，带浏览器 SQL 工作台。可运行 SQL、比较索引与全表扫描，并通过执行计划查看实际读页和解码行数。SQL 词法与语法分析由 [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) 提供，表目录、磁盘存储、查询算子、索引和事务由本项目实现。
 

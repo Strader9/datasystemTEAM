@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DataSystem Lite · SQL 实验台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 80% -30%,#292653,transparent 54%),#0b0d14;color:#f4f5ff;font:15px "Segoe UI","Microsoft YaHei UI",sans-serif}main{width:min(1110px,93%);margin:auto}
+header,section,nav,button{display:flex;align-items:center;gap:12px}header{padding:26px 0;border-bottom:1px solid #282c39}header strong{font-size:21px;letter-spacing:-.6px}small{color:#a69aff;letter-spacing:2px;font-weight:700}svg{width:39px;color:#bdb4ff}header span{margin-left:auto;color:#9ea5bd;font-size:13px}header span:before{content:"●";color:#61dbbe;margin-right:8px}
+h1{font-size:clamp(24px,3vw,34px);letter-spacing:1px;margin:30px 0 8px}p{color:#aeb4ca;line-height:1.7;margin:0 0 20px}button{border:1px solid #313549;background:#161a28;color:#cbcee2;cursor:pointer;padding:11px 17px;border-radius:11px;font:inherit;transition:.18s}button:hover{transform:translateY(-2px);border-color:#a49bff}button[aria-pressed=true]{background:#282349;color:#c4bbff;border-color:#7466d6}button:disabled{opacity:.5}nav{flex-wrap:wrap;margin:22px 0}
+article{display:grid;grid-template-columns:1.8fr 1fr;gap:18px}aside,footer{background:#121520;border:1px solid #2a2e40;border-radius:18px;padding:21px;min-width:0}section{justify-content:space-between;height:34px;margin-bottom:16px}textarea{width:100%;display:block;min-height:184px;border:1px solid #292f46;border-radius:10px;padding:15px;background:#0b0e18;color:#d5d2fc;font:15px/1.6 Consolas,monospace;resize:vertical}textarea:focus{outline:1px solid #9885ff}#run{background:#a89aff;color:#141129;font-weight:700;font-size:14px;padding:9px 16px}#trace{display:grid;gap:8px}#trace div{border-left:2px solid #8473ec;background:#1b1e30;padding:9px 12px;border-radius:3px 10px 10px 3px;font:14px/1.45 Consolas,monospace;color:#d5d7ee;animation:enter .25s both}
+footer{margin:18px 0 36px;overflow:auto}#status{color:#72dfbf;font-size:14px}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:12px 16px;border-bottom:1px solid #272c3e;white-space:pre-wrap}th{background:#1c2032;color:#b9b5f3}td{font:15px Consolas,monospace}#result{white-space:pre-wrap;overflow-wrap:anywhere}#result.error{color:#ffa8a8}
+@keyframes enter{from{opacity:0;transform:translateY(6px)}}@media(max-width:760px){article{grid-template-columns:1fr}header span{font-size:11px}button{padding:9px;font-size:13px}nav{gap:6px}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<main>
+<header><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M3 11 20 3l17 8-17 8zM3 20l17 8 17-8M3 29l17 8 17-8"/></svg><strong>DataSystem</strong><small>LITE</small><span>本机临时库</span></header>
+<h1>SQL 实验台</h1>
+<p>订单表 orders 有 6 条记录，分布在 3 个数据页。客户表 customers 有 3 位客户。重启工作台会重置示例。</p>
+<nav aria-label="示例查询"><button>01　全表扫描</button><button>02　分散查找</button><button>03　连接与聚合</button></nav>
+<article>
+<aside><section><strong>SQL 编辑器</strong><button id="run">▶　运行 SQL</button></section>
+<textarea id="sql" spellcheck="false" aria-label="SQL 编辑器"></textarea></aside>
+<aside><section><strong>执行步骤</strong><small>TRACE</small></section><div id="trace"></div></aside>
+</article>
+<footer aria-live="polite"><section><strong>查询结果</strong><span id="status"></span></section><div id="result"></div></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const samples=['SELECT * FROM orders;', 'SELECT id, amount\nFROM orders\nWHERE id IN (103, 2407);',
+'SELECT c.name, COUNT(*) AS orders, SUM(o.amount) AS total\nFROM customers c\nJOIN orders o ON c.id = o.customer\nWHERE o.amount >= 10\nGROUP BY c.name;']
+const tabs=[...document.querySelectorAll('nav button')]
+function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+function mark(i){tabs.forEach((tab,n)=>tab.setAttribute('aria-pressed',String(i===n)))}
+function example(i){mark(i);$('sql').value=samples[i];execute()}
+async function execute(){
+  if($('run').disabled)return
+  const result=$('result'),trace=$('trace')
+  const controls=[...tabs,$('run')]
+  controls.forEach(b=>b.disabled=true)
+  $('sql').readOnly=true
+  result.replaceChildren();trace.replaceChildren();result.className='';$('status').textContent='执行中…'
+  try{
+    const response=await fetch('/query',{method:'POST',body:$('sql').value})
+    const data=await response.json()
+    if(!response.ok)throw Error(data.error)
+    for(const line of data.trace.split(/\r?\n/).filter(Boolean))add(trace,'div',line)
+    $('status').textContent=(data.rows?data.total+' 行'+(data.total>500?'（显示前 500 行）':'')+'  ·  ':'')+data.ms+' ms'
+    if(!data.rows){result.textContent=data.message;return}
+    const table=add(result,'table','')
+    for(const [i,row] of [data.headers,...data.rows].entries()){
+      const tr=add(table,'tr','')
+      for(const value of row)add(tr,i?'td':'th',value)
+    }
+  }catch(e){result.className='error';result.textContent=e.message;$('status').textContent='执行失败'}
+  finally{controls.forEach(b=>b.disabled=false);$('sql').readOnly=false}
+}
+tabs.forEach((tab,i)=>tab.onclick=()=>example(i))
+$('sql').oninput=()=>mark(-1)
+$('sql').onkeydown=e=>{if(e.ctrlKey&&e.key==='Enter')execute()}
+$('run').onclick=execute
+example(1)
+</script>
+</html>

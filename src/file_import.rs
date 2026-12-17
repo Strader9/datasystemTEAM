@@ -232,9 +232,6 @@ pub fn command(mode: &str, args: Vec<OsString>) -> Result<()> {
     let (db, table) = target.ok_or("missing import target")?;
     let tx = Transaction::begin(db)?;
     let rows = data.rows.into_iter().map(|row| {
-        if row.len() != schema.len() {
-            return Err("row width mismatch".into());
-        }
         row.into_iter()
             .zip(&schema)
             .map(|(text, col)| match col.kind {

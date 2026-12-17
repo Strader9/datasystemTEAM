@@ -1,3 +1,6 @@
 /target/
 /data/
 /dist/
+/lite/target/
+/lite/data/
+/editions-out/
