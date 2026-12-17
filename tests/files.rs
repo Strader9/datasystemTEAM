@@ -52,3 +52,51 @@ fn preview_and_import_preserve_text_and_rollback_all_batches() {
     fs::write(&jsonfile, r#"[{"id":1},{"id":null}]"#).unwrap();
     assert!(!engine(&[preview, &jsonfile]).status.success());
 }
+
+#[test]
+fn streamed_load_and_external_index_match_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("scale");
+    let path = temp.path().join("data.csv");
+    let mut csv = String::from("id,code\n");
+    for i in 0..20001 {
+        csv.push_str(&format!(
+            "{},{}\n",
+            (i * 1777) % 391,
+            if i == 20000 { "007" } else { "123" }
+        ));
+    }
+    fs::write(&path, csv).unwrap();
+    let out = engine(&[Path::new("--import-file"), &db, Path::new("t"), &path]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = db.join(fs::read_to_string(db.join("current-generation")).unwrap());
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".rows"))
+            .count(),
+        1
+    );
+    let script = temp.path().join("query.sql");
+    let run = |sql: &str| {
+        fs::write(&script, sql).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
+            .env("DATASYSTEM_INDEX_RUN_KEYS", "153")
+            .arg(&db)
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let sql = "SELECT id,code FROM t WHERE id IN (2,173,387) ORDER BY id,code;";
+    let baseline = run(sql);
+    run("CREATE INDEX ix ON t(id);");
+    assert_eq!(run(sql), baseline);
+    assert!(run(&format!("EXPLAIN ANALYZE {sql}")).contains("B+ Tree"));
+    assert_eq!(
+        run("SELECT COUNT(*) AS n FROM t WHERE code='007';"),
+        "n\n1\n"
+    );
+}

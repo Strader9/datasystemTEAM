@@ -8,14 +8,86 @@ struct Dataset {
     rows: Vec<Vec<String>>,
 }
 
-fn csv_data(path: &Path) -> Result<Dataset> {
-    let mut csv = csv::Reader::from_path(path)?;
-    let names = csv.headers()?.iter().map(str::to_owned).collect();
-    let rows = csv
-        .records()
-        .map(|record| Ok(record?.iter().map(str::to_owned).collect()))
-        .collect::<Result<_>>()?;
-    Ok(Dataset { names, rows })
+// Keep the original handle open for both passes. Verify the second pass
+// against the first before publishing, including fields with leading zeroes.
+fn csv_rows(path: &Path, target: Option<(&Path, &str)>) -> Result<()> {
+    let mut input = csv::Reader::from_path(path)?;
+    let header = input.headers()?.clone();
+    check_names(header.iter())?;
+    let start = input.position().clone();
+    let mut integers = vec![true; header.len()];
+    let mut preview = Vec::new();
+    let mut count = 0;
+    let mut digest = crc32fast::Hasher::new();
+    for row in input.records() {
+        let row = row?;
+        fingerprint(&mut digest, &row);
+        for (is_int, field) in integers.iter_mut().zip(&row) {
+            *is_int = *is_int && canonical_integer(field).is_some();
+        }
+        if count < 8 {
+            preview.push(row.iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+        count += 1;
+    }
+    let schema: Vec<_> = header
+        .iter()
+        .zip(integers)
+        .map(|(name, int)| Column {
+            name: name.into(),
+            kind: if count > 0 && int {
+                Kind::Int
+            } else {
+                Kind::Text
+            },
+        })
+        .collect();
+    let Some((db, table)) = target else {
+        println!("{}", json!({"columns":schema,"rows":preview,"count":count}));
+        return Ok(());
+    };
+    input.seek(start)?;
+    let mut check = crc32fast::Hasher::new();
+    let rows = input.records().map(|record| {
+        let record = record?;
+        fingerprint(&mut check, &record);
+        record
+            .iter()
+            .zip(&schema)
+            .map(|(field, col)| match col.kind {
+                Kind::Int => Ok(Value::Int(field.parse()?)),
+                Kind::Text => Ok(Value::Text(field.to_owned())),
+            })
+            .collect::<Result<Row>>()
+    });
+    let tx = Transaction::begin(db)?;
+    let written = tx.store.load_new(table, &schema, rows)?;
+    if written != count || digest.finalize() != check.finalize() {
+        return Err("CSV changed during import".into());
+    }
+    tx.commit()?;
+    println!("{}", json!({"table":table,"count":count}));
+    Ok(())
+}
+
+fn fingerprint(hash: &mut crc32fast::Hasher, row: &csv::StringRecord) {
+    for field in row {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+}
+
+fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.trim().is_empty() || !seen.insert(name) {
+            return Err("列名不能为空或重复".into());
+        }
+    }
+    if seen.is_empty() {
+        return Err("需要列名".into());
+    }
+    Ok(())
 }
 
 fn json_data(path: &Path) -> Result<Dataset> {
@@ -110,6 +182,15 @@ pub fn command(mode: &str, args: Vec<OsString>) -> Result<()> {
         .get(positional)
         .map(|s| s.to_str().ok_or("工作表名编码无效"))
         .transpose()?;
+    let target = if importing {
+        let table = args[1].to_str().ok_or("表名编码无效")?;
+        if table.trim().is_empty() || table.len() > 100 {
+            return Err("表名必须为 1 至 100 个 UTF-8 字节".into());
+        }
+        Some((Path::new(&args[0]), table))
+    } else {
+        None
+    };
     let data = match path
         .extension()
         .and_then(|s| s.to_str())
@@ -117,19 +198,14 @@ pub fn command(mode: &str, args: Vec<OsString>) -> Result<()> {
         .to_ascii_lowercase()
         .as_str()
     {
-        "csv" if sheet.is_none() => csv_data(path)?,
+        "csv" if sheet.is_none() => return csv_rows(path, target),
         "json" if sheet.is_none() => json_data(path)?,
         "xls" | "xlsx" => excel_data(path, sheet)?,
         _ => return Err("请选择 CSV、JSON、XLS 或 XLSX 文件；只有 Excel 可指定工作表".into()),
     };
-    let mut seen = HashSet::new();
-    if data.names.is_empty()
-        || data
-            .names
-            .iter()
-            .any(|name| name.trim().is_empty() || !seen.insert(name))
-    {
-        return Err("列名不能为空或重复".into());
+    check_names(data.names.iter().map(String::as_str))?;
+    if data.rows.iter().any(|row| row.len() != data.names.len()) {
+        return Err("row width mismatch".into());
     }
     let schema: Vec<_> = data
         .names
@@ -153,34 +229,21 @@ pub fn command(mode: &str, args: Vec<OsString>) -> Result<()> {
         println!("{}", json!({"columns":schema,"rows":preview,"count":count}));
         return Ok(());
     }
-    let table = args[1].to_str().ok_or("表名编码无效")?;
-    if table.trim().is_empty() || table.len() > 100 {
-        return Err("表名必须为 1 至 100 个 UTF-8 字节".into());
-    }
-    let tx = Transaction::begin(Path::new(&args[0]))?;
-    if tx.store.tables()?.iter().any(|existing| existing == table) {
-        return Err(format!("表 {table} 已存在，请使用新表名").into());
-    }
-    tx.store.create(table, &schema)?;
-    let mut batch = Vec::with_capacity(1024);
-    for row in data.rows {
-        let values: Row = row
-            .into_iter()
+    let (db, table) = target.ok_or("missing import target")?;
+    let tx = Transaction::begin(db)?;
+    let rows = data.rows.into_iter().map(|row| {
+        if row.len() != schema.len() {
+            return Err("row width mismatch".into());
+        }
+        row.into_iter()
             .zip(&schema)
             .map(|(text, col)| match col.kind {
                 Kind::Int => Ok(Value::Int(text.parse()?)),
                 Kind::Text => Ok(Value::Text(text)),
             })
-            .collect::<Result<_>>()?;
-        batch.push(values);
-        if batch.len() == 1024 {
-            tx.store.insert(table, &batch)?;
-            batch.clear();
-        }
-    }
-    if !batch.is_empty() {
-        tx.store.insert(table, &batch)?;
-    }
+            .collect::<Result<Row>>()
+    });
+    tx.store.load_new(table, &schema, rows)?;
     tx.commit()?;
     println!("{}", json!({"table":table,"count":count}));
     Ok(())

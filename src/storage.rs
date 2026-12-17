@@ -469,6 +469,29 @@ impl Store {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    // Only for a new table inside an unpublished import transaction. Keep a
+    // single page packer alive across rows so batch boundaries waste no pages.
+    pub fn load_new(
+        &self,
+        table: &str,
+        schema: &[Column],
+        rows: impl Iterator<Item = Result<Row>>,
+    ) -> Result<usize> {
+        self.create(table, schema)?;
+        let file = File::create_new(self.path(table, "rows"))?;
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, &file);
+        let mut pages = PagePacker::new(&mut out);
+        let mut count = 0;
+        for row in rows {
+            pages.push(&row?, schema)?;
+            count += 1;
+        }
+        pages.finish()?;
+        out.flush()?;
+        file.sync_all()?;
+        Ok(count)
+    }
+
     pub fn insert(&self, table: &str, rows: &[Row]) -> Result<()> {
         // DELETE also calls insert with an empty replacement batch.
         match fs::remove_file(self.path(table, "stats")) {
@@ -644,16 +667,16 @@ impl Store {
         count: u64,
     ) -> Result<()> {
         let mut table_file = self.table_file(table)?;
-        let mut entries = Vec::new();
+        let mut entries = crate::index::Builder::new()?;
         for id in start..count {
             for (offset, row) in table_file.read(id, None, usize::MAX)? {
                 let Some(Value::Int(key)) = row.get(index) else {
                     return Err("invalid indexed record".into());
                 };
-                entries.push((*key, crate::index::record_pointer(id, offset)?));
+                entries.push((*key, crate::index::record_pointer(id, offset)?))?;
             }
         }
-        crate::index::build(path, count, entries)
+        entries.finish(path, count)
     }
 
     fn index_path(&self, table: &str, column: usize) -> PathBuf {

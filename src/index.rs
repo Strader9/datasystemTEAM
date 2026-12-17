@@ -22,10 +22,24 @@ pub fn record_pointer(page: u64, offset: usize) -> Result<u64> {
         .ok_or_else(|| "record pointer overflow".into())
 }
 
-pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Result<()> {
-    entries.sort_unstable();
-    entries.dedup();
+mod runs;
+pub use runs::Builder;
+type Entry = (i64, u64);
 
+#[cfg(test)]
+fn build(path: &Path, data_pages: u64, entries: Vec<Entry>) -> Result<()> {
+    let mut builder = Builder::new()?;
+    for entry in entries {
+        builder.push(entry)?;
+    }
+    builder.finish(path, data_pages)
+}
+
+fn write_tree(
+    path: &Path,
+    data_pages: u64,
+    entries: impl Iterator<Item = Result<Entry>>,
+) -> Result<()> {
     let temporary = path.with_extension(format!(
         "{}-building",
         path.extension().unwrap_or_default().to_string_lossy()
@@ -39,17 +53,30 @@ pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Resu
     let mut next_id = 1u64;
     let mut level = Vec::new();
 
-    // Leaves carry (key, data page). Internal entries carry (maximum key, child page).
-    // Maximum keys let descent find the leftmost leaf with a duplicate boundary key.
-    let chunks = entries.chunks(CAPACITY);
-    let count = chunks.len();
-    for (index, chunk) in chunks.enumerate() {
-        let next = if index + 1 < count { next_id + 1 } else { 0 };
-        write_node(&mut file, true, next, chunk)?;
-        level.push((chunk[chunk.len() - 1].0, next_id));
+    // Delay each full leaf until the next distinct pointer is known.
+    let mut leaf = Vec::with_capacity(CAPACITY);
+    let mut first = None;
+    let mut last = None;
+    for entry in entries {
+        let entry = entry?;
+        if last == Some(entry) {
+            continue;
+        }
+        if leaf.len() == CAPACITY {
+            write_node(&mut file, true, next_id + 1, &leaf)?;
+            level.push((leaf[CAPACITY - 1].0, next_id));
+            next_id += 1;
+            leaf.clear();
+        }
+        first.get_or_insert(entry);
+        last = Some(entry);
+        leaf.push(entry);
+    }
+    if let Some(&(key, _)) = leaf.last() {
+        write_node(&mut file, true, 0, &leaf)?;
+        level.push((key, next_id));
         next_id += 1;
     }
-
     while level.len() > 1 {
         let mut parents = Vec::new();
         for chunk in level.chunks(CAPACITY) {
@@ -65,7 +92,7 @@ pub fn build(path: &Path, data_pages: u64, mut entries: Vec<(i64, u64)>) -> Resu
     header[8..16].copy_from_slice(&data_pages.to_le_bytes());
     let root = level.first().map_or(0, |entry| entry.1);
     header[16..24].copy_from_slice(&root.to_le_bytes());
-    if let (Some(&(min, _)), Some(&(max, _))) = (entries.first(), entries.last()) {
+    if let (Some((min, _)), Some((max, _))) = (first, last) {
         header[24] = 1;
         header[25..33].copy_from_slice(&min.to_le_bytes());
         header[33..41].copy_from_slice(&max.to_le_bytes());
