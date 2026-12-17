@@ -4,6 +4,7 @@ use std::collections::BinaryHeap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use tempfile::NamedTempFile;
 
+#[derive(PartialEq)]
 pub struct SortKey {
     pub column: usize,
     pub ascending: bool,

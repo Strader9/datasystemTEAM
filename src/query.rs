@@ -1036,9 +1036,7 @@ pub fn execute(
         stats = Stats::operator("Filter", scanned, kept, vec![stats]);
     }
     if !windows.is_empty() {
-        for w in windows {
-            w.apply(&mut buffered)?;
-        }
+        window::Window::apply_all(&windows, &mut buffered)?;
         for (ordinal, row) in buffered.iter().enumerate() {
             if result.wants_row(ordinal) {
                 result.push(project_scalars(&output, row)?, ordinal)?;

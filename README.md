@@ -111,7 +111,25 @@ HAVING COUNT(*) >= 2
 ORDER BY total DESC, customer_id;
 ```
 
-`SELECT`、过滤条件和 `UPDATE` 右侧支持整数加减乘除和取余。整数除法向零截断，除零与溢出会报错。`LIKE` 支持 `%`、`_` 和单字符 `ESCAPE`。存储列仍限于非空整数和文本，空输入的 `MIN/MAX/SUM` 返回 NULL。支持 WHERE 中的非关联 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 子查询。外连接没有匹配的列使用 NULL，`COUNT(列)` 只计非空值。排名窗口支持 `ROW_NUMBER()`、`RANK()` 和 `DENSE_RANK()`，可按列分区和排序。当前外连接在内存中构建右表，排名窗口缓存过滤后的输入，不支持关联子查询、窗口帧及同层分组与窗口混用。
+`SELECT`、过滤条件和 `UPDATE` 右侧支持整数加减乘除和取余。整数除法向零截断，除零与溢出会报错。`LIKE` 支持 `%`、`_` 和单字符 `ESCAPE`。存储列仍限于非空整数和文本，空输入的 `MIN/MAX/SUM` 返回 NULL。支持 WHERE 中的非关联 `IN`、`NOT IN`、`EXISTS`、`NOT EXISTS` 子查询。外连接没有匹配的列使用 NULL，`COUNT(列)` 只计非空值。当前外连接在内存中构建右表，暂不支持关联子查询。
+
+### 分析窗口
+
+支持 ROW_NUMBER、RANK、DENSE_RANK、NTILE、LAG、LEAD、FIRST_VALUE、LAST_VALUE，以及 SUM、COUNT、MIN、MAX 的窗口形式。参数使用列名，COUNT 也接受 *。LAG 和 LEAD 的偏移量为非负整数字面量，默认偏移一行，超出分区时返回指定常量或 NULL。NTILE 将余数优先分给前面的桶。
+
+以下示例取自 demo-advanced.sql，按地区查看上一条成绩、累计总分和最近两条记录的最高分。
+
+```sql
+SELECT id, region, score,
+       LAG(score) OVER (PARTITION BY region ORDER BY id) AS prev_score,
+       SUM(score) OVER (PARTITION BY region ORDER BY id ROWS UNBOUNDED PRECEDING) AS running_total,
+       MAX(score) OVER (PARTITION BY region ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS recent_best
+FROM scores ORDER BY region, id;
+```
+
+聚合与首尾取值省略帧时，按排序键累计到当前并列组末尾。没有排序键时覆盖整个分区。显式 ROWS 支持前后行数、当前行及无界端点，建议加入唯一排序键以确定并列行顺序。排名和偏移函数按分区计算。相邻且分区、排序键相同的窗口共享排序，滑动聚合增量维护区间。仍需在内存缓存过滤后的输入及窗口结果，暂不支持显式 RANGE、GROUPS、命名窗口或同层分组与窗口混用。
+
+发布版构建后可用 Node.js 24 执行 `node scale/check-windows.mjs`，与内置 SQLite 逐行核对 16 组窗口查询。
 
 ### 约束、窗口与统计信息
 

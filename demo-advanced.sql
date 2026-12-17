@@ -25,3 +25,9 @@ SELECT name FROM clients WHERE id IN
     (SELECT client_id FROM scores WHERE score >= 90) ORDER BY name;
 
 EXPLAIN ANALYZE SELECT score FROM scores WHERE region=1 AND id=2;
+
+SELECT id, region, score,
+       LAG(score) OVER (PARTITION BY region ORDER BY id) AS prev_score,
+       SUM(score) OVER (PARTITION BY region ORDER BY id ROWS UNBOUNDED PRECEDING) AS running_total,
+       MAX(score) OVER (PARTITION BY region ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS recent_best
+FROM scores ORDER BY region, id;
