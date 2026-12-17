@@ -36,6 +36,16 @@ fn run() -> Result<()> {
     {
         return file_import::command(&mode.to_string_lossy(), args.collect());
     }
+    #[cfg(not(target_os = "wasi"))]
+    if args.next_if(|s| s == "--recover").is_some() {
+        let path = PathBuf::from(args.next().ok_or("expected --recover <database>")?);
+        if args.next().is_some() {
+            return Err("expected --recover <database>".into());
+        }
+        let repaired = storage::wal::scrub(&path)?;
+        println!("RECOVER repaired_files={repaired}");
+        return Ok(());
+    }
     let use_indexes = args.next_if(|arg| arg == "--no-index").is_none();
     let format = if args.next_if(|arg| arg == "--workbench-json").is_some() {
         OutputFormat::JsonLines

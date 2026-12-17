@@ -51,7 +51,7 @@ mod rules;
 mod session;
 mod versions;
 #[cfg(not(target_os = "wasi"))]
-mod wal;
+pub(crate) mod wal;
 pub use session::Session;
 
 pub struct Store {
@@ -111,6 +111,8 @@ impl Transaction {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
+        #[cfg(not(target_os = "wasi"))]
+        wal::cleanup(&base, &writer.root)?;
         drop(snapshots);
         drop(publication);
         let staged = tempfile::Builder::new()
@@ -155,6 +157,8 @@ impl Transaction {
         let published = self.staged.keep();
         sync_directory(&published)?;
         sync_directory(&self.base)?;
+        #[cfg(not(target_os = "wasi"))]
+        let journal = wal::prepare(&self.base, &published)?;
         failpoint("before_publish");
         let publication = open_lock(&self.base.join("publication.lock"))?;
         #[cfg(not(target_os = "wasi"))]
@@ -164,15 +168,19 @@ impl Transaction {
         // Only the root-pointer change needs redo. WASI commits via IndexedDB.
         #[cfg(not(target_os = "wasi"))]
         {
-            wal::log(&self.base, &published)?;
+            wal::publish(&self.base, journal)?;
             failpoint("after_wal");
         }
-        pointer
-            .persist(self.base.join("current-generation"))
+        #[cfg(not(target_os = "wasi"))]
+        wal::replace(pointer, &self.base.join("current-generation"))
             .map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
+        #[cfg(target_os = "wasi")]
+        pointer.persist(self.base.join("current-generation"))?;
         sync_directory(&self.base)
             .map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
         failpoint("after_publish");
+        #[cfg(not(target_os = "wasi"))]
+        let _ = wal::cleanup(&self.base, &published);
         drop(publication);
         if previous.parent() == Some(self.base.as_path())
             && previous

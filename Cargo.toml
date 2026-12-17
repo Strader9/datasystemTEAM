@@ -10,3 +10,10 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 tempfile = "3.27.0"
 csv = "1"
 calamine = "0.35"
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+same-file = "1.0.6"
+crc32fast = "1.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
