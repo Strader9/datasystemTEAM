@@ -10,7 +10,7 @@ struct Witness {
 }
 
 impl Witness {
-    fn accept(&mut self, row: Row, gap: i64) {
+    fn accept(&mut self, row: &[Value], gap: i64) {
         if self.removed >= gap {
             return;
         }
@@ -21,11 +21,11 @@ impl Witness {
         self.count += 1;
         if self.keys.len() < 20 {
             self.keys.push(
-                row.into_iter()
+                row.iter()
                     .skip(1)
                     .map(|v| match v {
-                        Value::Int(n) => n.into(),
-                        Value::Text(s) => s.into(),
+                        Value::Int(n) => (*n).into(),
+                        Value::Text(s) => s.clone().into(),
                         Value::Null => unreachable!(),
                     })
                     .collect(),
@@ -48,10 +48,12 @@ pub(super) fn analyze(
     let [SelectItem::UnnamedExpr(Expr::Function(f))] = s.projection.as_slice() else {
         unreachable!()
     };
+    let name = f.name.to_string().to_ascii_uppercase();
+    let path = name == "STABILITY_PATH";
     let Plan::Scan { table, ranges, .. } = plan else {
-        return Err("STABILITY requires one table".into());
+        return Err("ranking analysis requires one table".into());
     };
-    let usage = "expected SELECT STABILITY(group_column, amount_column) FROM table [WHERE ...]";
+    let usage = "expected one standalone ranking function with group and amount columns, optionally filtered by WHERE";
     if s.distinct.is_some()
         || s.having.is_some()
         || query.order_by.is_some()
@@ -69,7 +71,7 @@ pub(super) fn analyze(
     let FunctionArguments::List(args) = &f.args else {
         return Err(usage.into());
     };
-    if args.args.len() != 2 || !args.clauses.is_empty() || args.duplicate_treatment.is_some() {
+    if args.args.len() < 2 || !args.clauses.is_empty() || args.duplicate_treatment.is_some() {
         return Err(usage.into());
     }
     let column = |a: &FunctionArg| -> Result<usize> {
@@ -83,12 +85,21 @@ pub(super) fn analyze(
     let group = column(&args.args[0])?;
     let amount = column(&args.args[1])?;
     if fields[amount].kind != Kind::Int {
-        return Err("STABILITY requires an integer amount".into());
+        return Err("ranking analysis requires an integer amount".into());
     }
-    let primary = store
-        .primary_columns(table)?
-        .ok_or("STABILITY requires a primary key for reproducible witnesses")?;
-    let mut totals = BTreeMap::<Value, i128>::new();
+    let scenario = scenario::Scenario::bind(&name, &args.args[2..], &fields[group].kind, fields)?;
+    let replacement = match &scenario {
+        Some(scenario::Scenario::Reprice(e)) => Some(e),
+        _ => None,
+    };
+    let group_limit =
+        std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE").map_or(Ok(100_000), |n| n.parse::<usize>())?;
+    let max_rows =
+        std::env::var("DATASYSTEM_SORT_MAX_ROWS").map_or(Ok(100_000), |s| s.parse::<usize>())?;
+    if group_limit == 0 || max_rows == 0 {
+        return Err("group and sort limits must be positive".into());
+    }
+    let mut totals = Groups::new(group_limit, 1 + usize::from(replacement.is_some()));
     let mut kept = 0;
     let scan = store.visit(table, ranges.clone(), None, &mut |row| {
         if let Some(p) = filter
@@ -100,26 +111,59 @@ pub(super) fn analyze(
             unreachable!()
         };
         if n < 0 {
-            return Err("STABILITY requires nonnegative amounts".into());
+            return Err("ranking analysis requires nonnegative amounts".into());
         }
-        *totals.entry(row[group].clone()).or_default() += i128::from(n);
+        let sums = &mut totals.entry(vec![row[group].clone()])?.sums;
+        sums[0] += i128::from(n);
+        if let Some(expr) = replacement {
+            let Value::Int(new) = *expr.get(&row)? else {
+                return Err("expected integer replacement".into());
+            };
+            if new < 0 {
+                return Err("negative WHAT_IF_EACH replacement".into());
+            }
+            sums[1] += i128::from(new);
+        }
         kept += 1;
         Ok(())
     })?;
     let mut children = vec![Stats::scan(table, &scan)];
-    // BTreeMap order breaks equal totals deterministically.
+    if let Some(scenario) = scenario {
+        return scenario.run(totals, sink, kept, children, max_rows);
+    }
+    let primary = store
+        .primary_columns(table)?
+        .ok_or("STABILITY requires a primary key for reproducible witnesses")?;
+    // Groups yields keys in ascending order, including after external merges.
     let mut best = None;
     let mut second = None;
-    for (key, total) in totals {
+    let (_, mut spill) = totals.finish(|mut group, state| {
+        let key = group.pop().unwrap();
+        let total = state.sums[0];
         let total = i64::try_from(total).map_err(|_| "STABILITY SUM overflow")?;
         if best.as_ref().is_none_or(|(_, v)| total > *v) {
-            second = best;
+            second = best.take();
             best = Some((key, total));
         } else if second.as_ref().is_none_or(|(_, v)| total > *v) {
             second = Some((key, total));
         }
+        Ok(())
+    })?;
+    let mut steps = 0;
+    if path && let Some(out) = &mut sink {
+        let mut names = [
+            "step",
+            "leader",
+            "amount",
+            "removed_sum",
+            "remaining",
+            "gap_after",
+        ]
+        .map(String::from)
+        .to_vec();
+        names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
+        out(QueryOutput::Headings(&names))?;
     }
-    let mut spill = 0;
     let result = match (best, second) {
         (None, _) => None,
         (Some((leader, total)), None) => Some(vec![
@@ -137,11 +181,6 @@ pub(super) fn analyze(
             let gap = total - next;
             let mut witness = Witness::default();
             if gap > 0 {
-                let max_rows = std::env::var("DATASYSTEM_SORT_MAX_ROWS")
-                    .map_or(Ok(100_000), |s| s.parse::<usize>())?;
-                if max_rows == 0 {
-                    return Err("sort row limit must be positive".into());
-                }
                 let keys: Vec<_> = (0..=primary.len())
                     .map(|column| SortKey {
                         column,
@@ -171,8 +210,26 @@ pub(super) fn analyze(
                     Ok(())
                 })?;
                 children.push(Stats::scan(table, &scan));
-                spill = sorted.finish(0, |row| {
-                    witness.accept(row, gap);
+                spill += sorted.finish(0, |row| {
+                    if witness.removed >= gap {
+                        return Ok(());
+                    }
+                    witness.accept(&row, gap);
+                    if path {
+                        steps += 1;
+                        if let Some(out) = &mut sink {
+                            let mut detail = vec![
+                                Value::Int(witness.count),
+                                leader.clone(),
+                                row[0].clone(),
+                                Value::Int(witness.removed),
+                                Value::Int(total - witness.removed),
+                                Value::Int(gap - witness.removed),
+                            ];
+                            detail.extend(row.into_iter().skip(1));
+                            out(QueryOutput::Row(&detail))?;
+                        }
+                    }
                     Ok(())
                 })?;
             }
@@ -189,6 +246,14 @@ pub(super) fn analyze(
             ])
         }
     };
+    if path {
+        return Ok(Stats::operator(
+            &format!("StabilityPath spill_bytes={spill}"),
+            kept,
+            steps,
+            children,
+        ));
+    }
     if let Some(out) = &mut sink {
         let names = [
             "status",

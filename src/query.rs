@@ -1,4 +1,5 @@
 mod join_order;
+mod scenario;
 mod stability;
 mod window;
 use crate::aggregate::{GroupState, Groups};
@@ -837,7 +838,10 @@ pub fn execute(
     }
 
     if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
-        && f.name.to_string().eq_ignore_ascii_case("stability")
+        && matches!(
+            f.name.to_string().to_ascii_uppercase().as_str(),
+            "STABILITY" | "STABILITY_PATH" | "RANK_TARGETS" | "WHAT_IF" | "WHAT_IF_EACH"
+        )
     {
         return stability::analyze(store, query, &fields, &plan, filter.as_ref(), sink);
     }

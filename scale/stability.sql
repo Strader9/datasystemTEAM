@@ -5,3 +5,9 @@ INSERT INTO sales_demo VALUES
 SELECT STABILITY(region, amount) FROM sales_demo;
 SELECT STABILITY(region, amount) FROM sales_demo WHERE id <> 3;
 EXPLAIN ANALYZE SELECT STABILITY(region, amount) FROM sales_demo;
+
+SELECT RANK_TARGETS(region, amount, 30) FROM sales_demo;
+SELECT WHAT_IF(region, amount, 'B', 81) FROM sales_demo;
+SELECT WHAT_IF(region, amount, 'A', -80, 'C', 10) FROM sales_demo;
+SELECT WHAT_IF_EACH(region, amount, amount * 9 / 10) FROM sales_demo;
+SELECT STABILITY_PATH(region, amount) FROM sales_demo;

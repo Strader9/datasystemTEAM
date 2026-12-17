@@ -56,9 +56,11 @@ impl GroupState {
 
 type Record = (Row, GroupState);
 
+const FAN_IN: usize = 16;
+
 pub struct Groups {
     active: BTreeMap<Row, GroupState>,
-    runs: Vec<Option<NamedTempFile>>,
+    runs: Vec<Vec<NamedTempFile>>,
     limit: usize,
     columns: usize,
     spill_bytes: u64,
@@ -101,17 +103,15 @@ impl Groups {
     }
 
     fn add_run(&mut self, mut run: NamedTempFile) -> Result<()> {
-        // One run per level bounds the number of pending files.
-        for slot in &mut self.runs {
-            match slot.take() {
-                Some(previous) => run = merge_runs(previous, run, &mut self.spill_bytes)?,
-                None => {
-                    *slot = Some(run);
-                    return Ok(());
-                }
+        // Compact only full levels. Each open run holds at most one head during merge.
+        for level in &mut self.runs {
+            level.push(run);
+            if level.len() < FAN_IN {
+                return Ok(());
             }
+            run = merge_runs(std::mem::take(level), &mut self.spill_bytes)?;
         }
-        self.runs.push(Some(run));
+        self.runs.push(vec![run]);
         Ok(())
     }
 
@@ -130,24 +130,18 @@ impl Groups {
                 let run = self.flush()?;
                 self.add_run(run)?;
             }
-            let mut runs = self.runs.into_iter().flatten().peekable();
-            let mut merged = runs.next().expect("at least one spilled run");
-            while let Some(run) = runs.next() {
-                if runs.peek().is_none() {
-                    merge_records(&merged, &run, |(key, state)| {
-                        emit(key, state)?;
-                        count += 1;
-                        Ok(())
-                    })?;
-                    return Ok((count, self.spill_bytes));
-                }
-                merged = merge_runs(merged, run, &mut self.spill_bytes)?;
+            let mut runs = std::collections::VecDeque::from_iter(self.runs.into_iter().flatten());
+            while runs.len() > FAN_IN {
+                // Reduce small levels first and reserve the last merge for direct output.
+                let n = (runs.len() - 2) % (FAN_IN - 1) + 2;
+                let merged = merge_runs(runs.drain(..n).collect(), &mut self.spill_bytes)?;
+                runs.push_front(merged);
             }
-            let mut records = read_run(&merged)?;
-            while let Some((key, state)) = next_record(&mut records)? {
+            merge_records(runs.into(), |(key, state)| {
                 emit(key, state)?;
                 count += 1;
-            }
+                Ok(())
+            })?;
         }
         Ok((count, self.spill_bytes))
     }
@@ -159,22 +153,18 @@ fn read_run(run: &NamedTempFile) -> Result<impl Iterator<Item = Result<Record>> 
         .map(|line| Ok(serde_json::from_str(&line?)?)))
 }
 
-fn next_record(records: &mut impl Iterator<Item = Result<Record>>) -> Result<Option<Record>> {
-    records.next().transpose()
-}
-
 fn write_record(writer: &mut impl Write, record: &Record) -> Result<()> {
     serde_json::to_writer(&mut *writer, record)?;
     writer.write_all(b"\n")?;
     Ok(())
 }
 
-fn merge_runs(left: NamedTempFile, right: NamedTempFile, bytes: &mut u64) -> Result<NamedTempFile> {
+fn merge_runs(runs: Vec<NamedTempFile>, bytes: &mut u64) -> Result<NamedTempFile> {
     let mut merged = tempfile::Builder::new()
         .prefix("datasystem-groups-")
         .tempfile()?;
     let mut writer = BufWriter::new(merged.as_file_mut());
-    merge_records(&left, &right, |record| write_record(&mut writer, &record))?;
+    merge_records(runs, |record| write_record(&mut writer, &record))?;
     writer.flush()?;
     drop(writer);
     *bytes += merged.as_file().metadata()?.len();
@@ -182,41 +172,33 @@ fn merge_runs(left: NamedTempFile, right: NamedTempFile, bytes: &mut u64) -> Res
 }
 
 fn merge_records(
-    left: &NamedTempFile,
-    right: &NamedTempFile,
+    runs: Vec<NamedTempFile>,
     mut emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    let mut left_records = read_run(left)?;
-    let mut right_records = read_run(right)?;
-    let mut a = next_record(&mut left_records)?;
-    let mut b = next_record(&mut right_records)?;
-    while let (Some((left_key, _)), Some((right_key, _))) = (&a, &b) {
-        let record = match left_key.cmp(right_key) {
-            std::cmp::Ordering::Less => {
-                std::mem::replace(&mut a, next_record(&mut left_records)?).unwrap()
-            }
-            std::cmp::Ordering::Greater => {
-                std::mem::replace(&mut b, next_record(&mut right_records)?).unwrap()
-            }
-            std::cmp::Ordering::Equal => {
-                let (key, mut state) =
-                    std::mem::replace(&mut a, next_record(&mut left_records)?).unwrap();
-                let (_, other) =
-                    std::mem::replace(&mut b, next_record(&mut right_records)?).unwrap();
-                state.merge(other)?;
-                (key, state)
-            }
-        };
-        emit(record)?;
+    debug_assert!(runs.len() <= FAN_IN);
+    let mut inputs = runs.iter().map(read_run).collect::<Result<Vec<_>>>()?;
+    // The source index keeps equal keys from different files distinct until folded.
+    let mut heads = BTreeMap::new();
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if let Some((key, state)) = input.next().transpose()? {
+            heads.insert((key, i), state);
+        }
     }
-    for record in a
-        .into_iter()
-        .map(Ok)
-        .chain(b.into_iter().map(Ok))
-        .chain(left_records)
-        .chain(right_records)
-    {
-        emit(record?)?;
+    let mut pending: Option<Record> = None;
+    while let Some(((key, i), state)) = heads.pop_first() {
+        if let Some((previous, combined)) = &mut pending
+            && *previous == key
+        {
+            combined.merge(state)?;
+        } else if let Some(record) = pending.replace((key, state)) {
+            emit(record)?;
+        }
+        if let Some((next, state)) = inputs[i].next().transpose()? {
+            heads.insert((next, i), state);
+        }
+    }
+    if let Some(record) = pending {
+        emit(record)?;
     }
     Ok(())
 }
@@ -225,6 +207,37 @@ fn merge_records(
 mod tests {
     use super::*;
     use crate::storage::Value;
+
+    #[test]
+    fn many_runs_preserve_counts_extrema_and_wide_sums() -> Result<()> {
+        let mut groups = Groups::new(1, 1);
+        let wide = i128::from(i64::MAX) + 1;
+        for i in 0..(FAN_IN * FAN_IN + FAN_IN * 2 - 1) {
+            let state = groups.entry(vec![Value::Int((i % 3) as i64)])?;
+            state.count += 1;
+            state.present[0] += 1;
+            state.sums[0] += wide;
+            state.extreme(0, Value::Int(i as i64), true);
+        }
+        let mut found = 0;
+        let (n, _) = groups.finish(|key, state| {
+            let expected: Vec<_> = (0..(FAN_IN * FAN_IN + FAN_IN * 2 - 1))
+                .filter(|i| key[0] == Value::Int((i % 3) as i64))
+                .collect();
+            assert_eq!(state.count, expected.len() as i64);
+            assert_eq!(state.present[0], state.count);
+            assert_eq!(state.sums[0], wide * i128::from(state.count));
+            assert_eq!(
+                state.extrema[0],
+                Some((Value::Int(*expected.last().unwrap() as i64), true))
+            );
+            found += state.count;
+            Ok(())
+        })?;
+        assert_eq!(n, 3);
+        assert_eq!(found, (FAN_IN * FAN_IN + FAN_IN * 2 - 1) as i64);
+        Ok(())
+    }
 
     #[test]
     fn external_merge_combines_groups_across_compaction_levels() -> Result<()> {
