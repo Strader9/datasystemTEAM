@@ -770,13 +770,6 @@ pub fn execute(
     let table = bind_table(store, &source.relation, &mut fields)?;
     let mut inputs = vec![(table.clone(), fields.len())];
     let mut edges = Vec::new();
-    let mut reorder =
-        source.joins.len() >= 2 && std::env::var_os("DATASYSTEM_FIXED_JOIN_ORDER").is_none();
-    let mut plan = Plan::Scan {
-        table,
-        ranges: BTreeMap::new(),
-        covered: None,
-    };
     for join in &source.joins {
         let (constraint, keep_left, keep_right) = match &join.join_operator {
             JoinOperator::Inner(c) => (c, false, false),
@@ -785,13 +778,8 @@ pub fn execute(
             JoinOperator::FullOuter(c) => (c, true, true),
             _ => return Err("unsupported join type".into()),
         };
-        let JoinConstraint::On(Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        }) = constraint
-        else {
-            return Err("JOIN requires an equality condition".into());
+        let JoinConstraint::On(Expr::BinaryOp { left, op, right }) = constraint else {
+            return Err("JOIN requires a column comparison".into());
         };
         let boundary = fields.len();
         let right_table = bind_table(store, &join.relation, &mut fields)?;
@@ -799,6 +787,15 @@ pub fn execute(
             (bind(left, &fields)?, bind(right, &fields)?)
         else {
             return Err("JOIN expects one column from each side".into());
+        };
+        use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+        let op = match op {
+            Lt if left > right => Gt,
+            LtEq if left > right => GtEq,
+            Gt if left > right => Lt,
+            GtEq if left > right => LtEq,
+            Eq | NotEq | Lt | LtEq | Gt | GtEq => op.clone(),
+            _ => return Err("unsupported JOIN comparison".into()),
         };
         let (left, right) = (left.min(right), left.max(right));
         if left >= boundary || right < boundary {
@@ -808,29 +805,28 @@ pub fn execute(
             return Err("JOIN columns must have the same type".into());
         }
         inputs.push((right_table.clone(), fields.len()));
-        edges.push((left, right));
-        reorder &= !keep_left && !keep_right;
-        plan = Plan::Join {
-            right_ranges: IndexRanges::new(),
-            left: Box::new(plan),
-            right: right_table,
-            keys: (left, right - boundary),
-            outer: (keep_left || keep_right).then_some(crate::join::Outer {
-                left_width: boundary,
-                right_width: fields.len() - boundary,
-                keep_left,
-                keep_right,
-            }),
-        };
+        edges.push(join_order::Step {
+            left,
+            right,
+            op,
+            keep_left,
+            keep_right,
+        });
     }
     let filter = select
         .selection
         .as_ref()
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
-    if reorder {
-        plan = join_order::optimize(store, &fields, inputs, edges, filter.as_ref(), use_indexes)?;
-    }
+    let mut plan = if edges.is_empty() {
+        Plan::Scan {
+            table,
+            ranges: BTreeMap::new(),
+            covered: None,
+        }
+    } else {
+        join_order::plan(store, &fields, inputs, edges, filter.as_ref(), use_indexes)?
+    };
     match &plan {
         Plan::Scan { table, .. } => observe_filter(store, table, &filter)?,
         _ => store.require_table_validation(),
@@ -1335,20 +1331,22 @@ enum Plan {
         right: String,
         right_ranges: IndexRanges,
         keys: (usize, usize),
+        op: BinaryOperator,
         outer: Option<crate::join::Outer>,
     },
 }
 
 impl Plan {
     fn run(self, store: &Store, budget: usize, emit: &mut crate::join::Emit<'_>) -> Result<Stats> {
-        let (left, right, keys, outer, right_ranges) = match self {
+        let (left, right, keys, outer, right_ranges, op) = match self {
             Self::Join {
                 left,
                 right,
                 keys,
                 outer,
                 right_ranges,
-            } => (left, right, keys, outer, right_ranges),
+                op,
+            } => (left, right, keys, outer, right_ranges, op),
             Self::Input { table, ranges } => return join_order::scan(store, &table, ranges, emit),
             Self::Scan {
                 table,
@@ -1417,7 +1415,16 @@ impl Plan {
             .page_count(&right)?
             .saturating_mul(crate::storage::PAGE_SIZE as u64)
             > budget as u64;
-        let bytes = if let Some(ref outer) = outer {
+        let bytes = if op != BinaryOperator::Eq {
+            outer.as_ref().ok_or("missing range join widths")?.range(
+                &mut read_right,
+                &mut read_left,
+                keys,
+                &op,
+                &mut count_output,
+            )?;
+            0
+        } else if let Some(ref outer) = outer {
             outer.run(&mut read_right, &mut read_left, keys, &mut count_output)?;
             0
         } else if spill {
@@ -1437,7 +1444,9 @@ impl Plan {
             right_stats.expect("right side executed"),
         ];
         let mut stats = Stats::operator(
-            if outer.is_some() {
+            if op != BinaryOperator::Eq {
+                "Sorted Range Join"
+            } else if outer.is_some() {
                 "Outer Hash Join"
             } else if spill {
                 "Partitioned Hash Join"

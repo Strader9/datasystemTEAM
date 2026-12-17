@@ -188,14 +188,16 @@ cargo run --release --locked -- --recover .\data
 [三表实验](demo-join.sql) 在空库中创建两张各有 40 行的表和一张只有 1 行的表。前两表按重复键连接会产生 1,600 行，先连接选择性更高的两表只产生 1 行。最终查询均返回 40 条匹配。查看 `EXPLAIN ANALYZE` 中的 `Join Order`、估算行数和下层连接的实际 `rows_out`。
 
 - 3 至 10 个输入的等值内连接按连通子集做动态规划。11 个及以上使用贪心扩展。优化器估算哈希表构建、探测和中间结果的代价，搜索左深树。无统计信息时使用页数估算。估计值不等于实测时间。
-- 整数范围条件可在连接前过滤。执行完毕后恢复 SQL 字段位置，再检查完整条件。外连接及混合连接保持 SQL 顺序。需要确定性输出时请指定含唯一键的 `ORDER BY`。
+- 整数范围条件可在连接前过滤。执行完毕后恢复 SQL 字段位置，再检查完整条件。混合查询中，开头连续的等值内连接也可参与搜索。需要确定性输出时请指定含唯一键的 `ORDER BY`。
+- 当 WHERE 条件能排除补 NULL 的行时，优化器可把 LEFT、RIGHT、FULL 缩减为单侧外连接或内连接。连续等值 LEFT JOIN 会在满足 ON 依赖的候选中优先选择预计扇出较小的表，计划显示 `method=left-dependencies`。未缩减的 RIGHT、FULL 保留顺序。
+- INNER、LEFT、RIGHT、FULL 支持单列比较 `< <= > >= <>`。执行器对右表排序后用二分查找定位匹配区间，计划显示 `Sorted Range Join`。范围连接与外连接需要右表能装入内存。哈希分区预算适用于等值内连接。
 - 可设置环境变量 `DATASYSTEM_FIXED_JOIN_ORDER=1` 强制按 SQL 的连接顺序执行，取消该环境变量后恢复优化。对照测试见 [tests/join_order.rs](tests/join_order.rs)。
 
 ## 大查询配置
 
 | 环境变量 | 默认值 | 作用 |
 |---|---:|---|
-| `DATASYSTEM_JOIN_BUDGET_BYTES` | 64 MiB | 右表超过阈值时，使用磁盘分区哈希连接。 |
+| `DATASYSTEM_JOIN_BUDGET_BYTES` | 64 MiB | 等值内连接的右表超过阈值时，使用磁盘分区哈希连接。 |
 | `DATASYSTEM_GROUP_MAX_ACTIVE` | 100,000 | 活跃分组达到上限后，将部分聚合结果写入临时文件并归并。 |
 | `DATASYSTEM_SORT_MAX_ROWS` | 100,000 | 排序单段的最大候选行数。超过后分段归并。 |
 | `DATASYSTEM_GUI_PORT` | 自动分配 | 指定浏览器工作台的本机端口。 |

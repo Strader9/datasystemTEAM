@@ -109,4 +109,7 @@ test('WASM reorders joins without changing logical columns',async()=>{
   const sql='SELECT p.y,q.y,r.v FROM a p JOIN a q ON p.x=q.x JOIN b r ON q.y=r.v WHERE p.y>=3 ORDER BY p.y;'
   assert.deepEqual((await run(seed.files,sql)).lines,['p.y\tq.y\tr.v','3\t2\t2','4\t2\t2'])
   assert.match((await run(seed.files,'EXPLAIN ANALYZE '+sql)).lines.join(' '),/Join Order method=dp/)
+  const range='SELECT p.y,r.v,q.v FROM a p LEFT JOIN b r ON p.y=r.v LEFT JOIN b q ON q.v>p.y ORDER BY p.y;'
+  assert.deepEqual((await run(seed.files,range)).lines,['p.y\tr.v\tq.v','1\tNULL\t2','2\t2\tNULL','3\tNULL\tNULL','4\tNULL\tNULL'])
+  assert.match((await run(seed.files,'EXPLAIN ANALYZE '+range)).lines.join(' '),/Sorted Range Join/)
 })

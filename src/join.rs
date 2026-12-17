@@ -18,6 +18,65 @@ pub struct Outer {
 }
 
 impl Outer {
+    // Value::Null sorts last. Keep it for unmatched right output only.
+    pub fn range(
+        &self,
+        right: &mut Feed<'_>,
+        left: &mut Feed<'_>,
+        keys: (usize, usize),
+        op: &sqlparser::ast::BinaryOperator,
+        emit: &mut Emit<'_>,
+    ) -> Result<()> {
+        use sqlparser::ast::BinaryOperator::*;
+        let mut rows = Vec::new();
+        right(&mut |row| {
+            rows.push((row, false));
+            Ok(())
+        })?;
+        rows.sort_unstable_by(|a, b| a.0[keys.1].cmp(&b.0[keys.1]));
+        let n = rows.partition_point(|(r, _)| r[keys.1] != Value::Null);
+        left(&mut |mut row| {
+            let key = &row[keys.0];
+            let mut matched = false;
+            if *key != Value::Null {
+                let lo = rows[..n].partition_point(|(r, _)| &r[keys.1] < key);
+                let hi = rows[..n].partition_point(|(r, _)| &r[keys.1] <= key);
+                let spans = match op {
+                    Lt => [hi..n, 0..0],
+                    LtEq => [lo..n, 0..0],
+                    Gt => [0..lo, 0..0],
+                    GtEq => [0..hi, 0..0],
+                    NotEq => [0..lo, hi..n],
+                    _ => return Err("unsupported range join".into()),
+                };
+                for span in spans {
+                    for (other, seen) in &mut rows[span] {
+                        matched = true;
+                        *seen = true;
+                        let mut result = row.clone();
+                        result.extend_from_slice(other);
+                        emit(result)?;
+                    }
+                }
+            }
+            if !matched && self.keep_left {
+                row.resize(self.left_width + self.right_width, Value::Null);
+                emit(row)?;
+            }
+            Ok(())
+        })?;
+        if self.keep_right {
+            for (row, seen) in rows {
+                if !seen {
+                    let mut result = vec![Value::Null; self.left_width];
+                    result.extend(row);
+                    emit(result)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn run(
         &self,
         right: &mut Feed<'_>,
