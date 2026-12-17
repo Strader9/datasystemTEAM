@@ -47,6 +47,8 @@ pub struct Column {
 }
 
 mod session;
+#[cfg(not(target_os = "wasi"))]
+mod wal;
 pub use session::Session;
 
 pub struct Store {
@@ -153,8 +155,18 @@ impl Transaction {
         #[cfg(not(target_os = "wasi"))]
         publication.lock()?;
         let previous = current_generation(&self.base)?;
-        pointer.persist(self.base.join("current-generation"))?;
-        sync_directory(&self.base)?;
+        // All immutable pages and the new directory have already been synced.
+        // Only the root-pointer change needs redo. WASI commits via IndexedDB.
+        #[cfg(not(target_os = "wasi"))]
+        {
+            wal::log(&self.base, &published)?;
+            failpoint("after_wal");
+        }
+        pointer
+            .persist(self.base.join("current-generation"))
+            .map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
+        sync_directory(&self.base)
+            .map_err(|e| format!("commit outcome uncertain, reopen database: {e}"))?;
         failpoint("after_publish");
         drop(publication);
         if previous.parent() == Some(self.base.as_path())
@@ -244,6 +256,10 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
 impl Store {
     pub fn open(path: &Path, read_only: bool) -> Result<Self> {
         fs::create_dir_all(path)?;
+        #[cfg(not(target_os = "wasi"))]
+        if read_only {
+            wal::recover(path)?;
+        }
         let lock_name = if read_only {
             "publication.lock"
         } else {
@@ -254,6 +270,8 @@ impl Store {
             #[cfg(not(target_os = "wasi"))]
             lock.lock()
                 .map_err(|error| format!("cannot lock database {}: {error}", path.display()))?;
+            #[cfg(not(target_os = "wasi"))]
+            wal::recover(path)?;
             return Ok(Self {
                 root: current_generation(path)?,
                 _snapshot: None,
@@ -266,6 +284,10 @@ impl Store {
 
         #[cfg(not(target_os = "wasi"))]
         lock.lock_shared()?;
+        #[cfg(not(target_os = "wasi"))]
+        let source = wal::committed(path)?;
+        #[cfg(target_os = "wasi")]
+        let source = current_generation(path)?;
         let snapshot_lock = open_lock(&path.join("snapshots.lock"))?;
         #[cfg(not(target_os = "wasi"))]
         snapshot_lock.lock_shared()?;
@@ -273,7 +295,7 @@ impl Store {
             .prefix(".snapshot-")
             .tempdir_in(path)?;
         File::create(snapshot.path().join(".reader-snapshot"))?;
-        link_database(&current_generation(path)?, snapshot.path())?;
+        link_database(&source, snapshot.path())?;
         drop(lock);
         Ok(Self {
             root: snapshot.path().to_owned(),
