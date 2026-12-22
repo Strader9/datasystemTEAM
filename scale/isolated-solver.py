@@ -1,5 +1,7 @@
 """Launch one Scale solver in a separate, resource-limited Linux process."""
 import argparse
+import fcntl
+import signal
 import os
 from pathlib import Path
 import resource
@@ -10,6 +12,9 @@ parser.add_argument("--memory-mib", type=int, default=256)
 parser.add_argument("--cpu-seconds", type=int, default=300)
 parser.add_argument("--cores", type=int, default=1)
 parser.add_argument("--file-mib", type=int, default=512)
+parser.add_argument("--pool", type=Path, help="shared admission directory for solver processes")
+parser.add_argument("--slots", type=int, default=1)
+parser.add_argument("--wall-seconds", type=int, default=600)
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 command = args.command
@@ -17,8 +22,24 @@ if command[:1] == ["--"]:
     command = command[1:]
 if not command or command[0] not in ("--solve-stream", "--solve-quota", "--solve-model"):
     parser.error("expected -- followed by a Scale solver command")
-if min(args.memory_mib, args.cpu_seconds, args.cores, args.file_mib) < 1:
+if min(args.memory_mib, args.cpu_seconds, args.cores, args.file_mib, args.wall_seconds, args.slots) < 1:
     parser.error("limits must be positive")
+if args.pool:
+    args.pool.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for i in range(args.slots):
+        lease = (args.pool / f"slot-{i}.lock").open("a+b")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lease.close()
+            continue
+        os.set_inheritable(lease.fileno(), True)
+        break
+    else:
+        parser.exit(75, "solver admission pool busy\n")
+# Linux preserves the timer and inherited lock across exec.
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.alarm(args.wall_seconds)
 os.nice(10)
 os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:args.cores])
 for kind, limit in ((resource.RLIMIT_AS, args.memory_mib << 20),

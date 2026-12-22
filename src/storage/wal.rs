@@ -291,8 +291,8 @@ fn verified(file: &Path, img: &Image) -> Result<bool> {
 
 // A torn write can damage different pages in the two copies. Never
 // replace either file before a complete verified image has been staged.
-fn reconstruct(dest: &Path, alternate: &Path, img: &Image) -> Result<NamedTempFile> {
-    let mut tmp = NamedTempFile::new_in(dest.parent().ok_or("missing parent")?)?;
+fn reconstruct(stage: &Path, dest: &Path, alternate: &Path, img: &Image) -> Result<NamedTempFile> {
+    let mut tmp = NamedTempFile::new_in(stage)?;
     let mut inputs = [File::open(dest).ok(), File::open(alternate).ok()];
     let mut buf = [0; PAGE_SIZE];
     for (index, crc) in img.pages.iter().enumerate() {
@@ -343,6 +343,12 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
             File::create_new(redo.join(".journal"))?.sync_all()?;
         }
     }
+    // Publication is locked until repair finishes. Use the existing snapshot
+    // scavenger for orphaned work, never stage files in a committed directory.
+    let stage = tempfile::Builder::new()
+        .prefix(".snapshot-")
+        .tempdir_in(base)?;
+    File::create_new(stage.path().join(".reader-snapshot"))?;
     let mut repairs = Vec::new();
     let mut images = Vec::new();
     for (name, img) in &m.files {
@@ -353,10 +359,13 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
         }
         let live_ok = verified(&dest, img)?;
         if !live_ok {
-            repairs.push((reconstruct(&dest, &source, img)?, dest.clone()));
+            repairs.push((
+                reconstruct(stage.path(), &dest, &source, img)?,
+                dest.clone(),
+            ));
         }
         if (full || !live_ok) && !verified(&source, img)? {
-            images.push((reconstruct(&source, &dest, img)?, source));
+            images.push((reconstruct(stage.path(), &source, &dest, img)?, source));
         }
     }
     if !images.is_empty() {

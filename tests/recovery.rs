@@ -149,12 +149,28 @@ fn complementary_torn_pages_rebuild_both_files() {
     fs::write(&live, damaged).unwrap();
     fs::write(&redo, &bytes[..4096]).unwrap();
     fs::remove_file(db.join("current-generation")).unwrap();
+    let engine = env!("CARGO_BIN_EXE_datasystem_team");
+    let status = std::process::Command::new(engine)
+        .arg("--recover")
+        .arg(&db)
+        .env("DATASYSTEM_TEST_FAILPOINT", "after_redo_repair")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
     assert_eq!(
         query(&db, "SELECT COUNT(*) AS n FROM t;", true),
         "n\n1200\n"
     );
     assert_eq!(fs::read(live).unwrap(), bytes);
     assert_eq!(fs::read(redo).unwrap(), bytes);
+    assert!(
+        std::process::Command::new(engine)
+            .arg("--verify")
+            .arg(&db)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[cfg(any(windows, target_os = "linux"))]

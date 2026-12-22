@@ -1,5 +1,8 @@
 """Enforce a real file-size ceiling during DML and run a concurrent limited solver."""
 import json
+import os
+import signal
+import fcntl
 from pathlib import Path
 import resource
 import shutil
@@ -31,8 +34,19 @@ with tempfile.TemporaryDirectory() as tmp:
     with costs.open("wb") as f:
         f.truncate(40000000)
     cmd = [sys.executable, Path(__file__).with_name("isolated-solver.py"), "--engine", engine,
-           "--memory-mib", "96", "--cpu-seconds", "60", "--", "--solve-quota",
+           "--pool", root, "--wall-seconds", "90", "--memory-mib", "96", "--cpu-seconds", "60", "--", "--solve-quota",
            costs, "64", root / "work", "2"]
+    with (root / "slot-0.lock").open("a+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        busy = subprocess.run(cmd, capture_output=True, timeout=10)
+        assert busy.returncode == 75 and not (root / "work").exists()
+        assert sql("SELECT id FROM t;") == b"id\n1\n"
+    fifo = root / "blocked-input"
+    os.mkfifo(fifo)
+    blocked = cmd.copy()
+    blocked[blocked.index(costs)] = fifo
+    blocked[blocked.index("--wall-seconds") + 1] = "1"
+    assert subprocess.run(blocked, timeout=10).returncode == -signal.SIGALRM
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as solver:
         for i in range(2, 22):
             sql(f"INSERT INTO t VALUES({i});")

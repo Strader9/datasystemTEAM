@@ -78,9 +78,14 @@ with tempfile.TemporaryDirectory() as tmp:
         ready(procs[1])
         assert request(read)["rows"] == [[1], [2]]
         assert request("INSERT INTO t VALUES(3)")["status"]
+        role({"select": {"t": {"columns": ["id"], "where": {"id": 2}}}})
+        assert request({"table": "t", "columns": ["id"]})["rows"] == [[2]]
+        assert request({"table": "t", "columns": ["id"], "where": {"id": 1}})["error"] == "denied"
+        role({"select": {"t": {"columns": ["id"], "where": {}}}})
+        assert request({"table": "t", "columns": ["id"]})["error"] == "denied"
         records = events()
         assert len({e["epoch"] for e in records}) == 2
-        assert sum(e["event"] == "finished" for e in records) == 11
+        assert sum(e["event"] == "finished" for e in records) == 14
         assert sum(e["event"] == "replicated" for e in records) == 4
         Audit(state, key)
         tampered = state / "tampered"

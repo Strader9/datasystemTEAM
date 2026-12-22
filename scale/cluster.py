@@ -39,6 +39,9 @@ class Cluster:
         self.head = None
         self.uploaded = 0
         self.renew = 0
+        self.fetched = 0
+        self.reused = 0
+        self.previous = None
 
     def call(self, route, body):
         for server in self.servers:
@@ -76,11 +79,14 @@ class Cluster:
         reply = self.call("kv/txn", dict(compare=conditions, success=[dict(request_put=item)]))
         return reply.get("succeeded", False)
 
-    def acquire(self, renew=False):
+    def acquire(self, renew=False, expected=None):
         if not renew and self.get("leader") is not None:
             return False
         lease = self.call("lease/grant", {"TTL": self.ttl})["ID"]
-        ok = self.put("leader", self.token, [self.compare("leader", self.token if renew else None)], lease)
+        conditions = [self.compare("leader", self.token if renew else None)]
+        if expected is not None:
+            conditions.append(self.compare("head", expected))
+        ok = self.put("leader", self.token, conditions, lease)
         if ok:
             self.renew = time.monotonic() + self.ttl / 3
         return ok
@@ -91,15 +97,76 @@ class Cluster:
         if self.get("leader") != self.token or self.get("head") != self.head:
             raise RuntimeError("stale leader or version")
 
+    def manifest(self, head):
+        record = json.loads(head)
+        if "chunks" not in record:
+            return record
+        raw = bytearray()
+        for tag in record["chunks"]:
+            part = self.get("manifest/" + tag)
+            if not part or digest(part) != tag:
+                raise ValueError("missing or damaged manifest chunk")
+            raw.extend(part)
+        return json.loads(raw)
+
+    def pack(self, record):
+        raw = json.dumps(record, separators=(",", ":")).encode()
+        if len(raw) <= 131072:
+            return raw
+        chunks = []
+        for pos in range(0, len(raw), 131072):
+            part = raw[pos:pos + 131072]
+            tag = digest(part)
+            name = "manifest/" + tag
+            if not self.put(name, part, [self.compare(name, None)]) and self.get(name) != part:
+                raise ValueError("manifest collision")
+            chunks.append(tag)
+        return json.dumps(dict(version=record["version"], chunks=chunks)).encode()
+
+    def upload_batch(self, pending):
+        if not pending:
+            return
+        ops = [dict(request_put=dict(key=self.key(name), value=enc(block)))
+               for name, block in pending.items()]
+        conditions = [self.compare(name, None) for name in pending]
+        if self.call("kv/txn", dict(compare=conditions, success=ops)).get("succeeded"):
+            self.uploaded += len(pending)
+        else:
+            for name, block in pending.items():
+                if self.put(name, block, [self.compare(name, None)]):
+                    self.uploaded += 1
+                elif self.get(name) != block:
+                    raise ValueError("corrupt replica page")
+        pending.clear()
+
+    def download_batch(self, keys):
+        if not keys:
+            return {}
+        ops = [dict(request_range=dict(key=self.key("page/" + key))) for key in keys]
+        reply = self.call("kv/txn", dict(success=ops))
+        result = {}
+        for item in reply["responses"]:
+            rows = item["response_range"].get("kvs", [])
+            if not rows:
+                raise ValueError("missing replica page")
+            page = base64.b64decode(rows[0]["value"])
+            result[digest(page)] = page
+        if set(result) != set(keys):
+            raise ValueError("corrupt replica batch")
+        self.fetched += len(keys)
+        return result
+
     def publish(self, db):
         subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
         wal = (db / "commit.wal").read_bytes()
-        if self.head and json.loads(self.head)["wal"] == enc(wal):
+        if self.previous and self.previous["wal"] == enc(wal):
             self.fence()
             return
         log = json.loads(wal[8:])
         redo = db / log["generation"].replace(".generation-", ".redo-")
+        known = {key for keys in self.previous["pages"].values() for key in keys} if self.previous else set()
         pages = {}
+        pending = {}
         self.uploaded = 0
         for name in log["files"]:
             ids = pages[name] = []
@@ -107,22 +174,34 @@ class Cluster:
                 while block := f.read(4096):
                     key = digest(block)
                     ids.append(key)
-                    path = "page/" + key
-                    if self.call("kv/range", {"key": self.key(path), "keys_only": True}).get("kvs"):
+                    if key in known:
                         continue
-                    if self.put(path, block, [self.compare(path, None)]):
-                        self.uploaded += 1
-                    elif digest(self.get(path)) != key:
-                        raise ValueError("corrupt replica page")
-        head = json.dumps(dict(version=uuid.uuid4().hex, wal=enc(wal), pages=pages)).encode()
+                    if self.renew and time.monotonic() >= self.renew and not self.acquire(True):
+                        raise RuntimeError("publication fenced")
+                    known.add(key)
+                    pending["page/" + key] = block
+                    if len(pending) == 64:
+                        self.upload_batch(pending)
+        self.upload_batch(pending)
+        record = dict(version=uuid.uuid4().hex, wal=enc(wal), pages=pages)
+        head = self.pack(record)
         if len(head) > 400000:
             raise ValueError("experimental cluster manifest limit")
         if not self.put("head", head, [self.compare("leader", self.token), self.compare("head", self.head)]):
             raise RuntimeError("publication fenced")
         self.head = head
+        self.previous = record
 
-    def restore(self, db, head):
-        record = json.loads(head)
+    def restore(self, db, head, prior=None):
+        record = self.manifest(head)
+        self.fetched = self.reused = 0
+        old = {}
+        if prior and self.previous:
+            old_log = json.loads(base64.b64decode(self.previous["wal"])[8:])
+            src = prior / old_log["generation"].replace(".generation-", ".redo-")
+            for name, ids in self.previous["pages"].items():
+                for i, key in enumerate(ids):
+                    old[key] = (src / name, i * 4096)
         wal = base64.b64decode(record["wal"], validate=True)
         log = json.loads(wal[8:])
         if not re.fullmatch(r"\.generation-[A-Za-z0-9]+", log["generation"]):
@@ -134,8 +213,26 @@ class Cluster:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
                 raise ValueError("invalid WAL path")
             with (redo / name).open("xb") as out:
-                for key in record["pages"][name]:
-                    page = self.get("page/" + key)
+                ids = record["pages"][name]
+                for i, key in enumerate(ids):
+                    if i % 64 == 0:
+                        batch = self.download_batch(list(dict.fromkeys(
+                            k for k in ids[i:i+64] if k not in old)))
+                    page = batch.get(key)
+                    if key in old:
+                        path, offset = old[key]
+                        try:
+                            with path.open("rb") as inp:
+                                inp.seek(offset)
+                                page = inp.read(4096)
+                        except OSError:
+                            pass
+                    if page and digest(page) == key:
+                        if key in old:
+                            self.reused += 1
+                    else:
+                        page = self.get("page/" + key)
+                        self.fetched += 1
                     if not page or digest(page) != key:
                         raise ValueError("missing or corrupt replica page")
                     out.write(page)
@@ -143,3 +240,4 @@ class Cluster:
         for mode in ("--recover", "--verify"):
             subprocess.run([self.engine, mode, db], check=True, stdout=subprocess.DEVNULL)
         self.head = head
+        self.previous = record

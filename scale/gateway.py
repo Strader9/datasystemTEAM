@@ -147,24 +147,39 @@ if __name__ == "__main__":
     os.umask(0o077)
     if args.cluster:
         cluster = Cluster(json.loads(args.cluster.read_text()), args.engine.resolve())
-        while not cluster.acquire():
-            time.sleep(1)
-        head = cluster.get("head")
         if args.bootstrap:
-            if head is not None:
+            if not cluster.acquire():
+                raise RuntimeError("cluster already has a leader")
+            if cluster.get("head") is not None:
                 raise ValueError("cluster already initialized")
             with tempfile.TemporaryDirectory() as tmp:
                 seed = Path(tmp) / "seed"
                 subprocess.run([cluster.engine, "--backup", args.db.resolve(), seed], check=True)
                 cluster.publish(seed / "db")
-        elif head is None:
-            raise ValueError("bootstrap cluster before serving")
         else:
-            with tempfile.TemporaryDirectory(dir=args.db) as tmp:
-                private = Path(tmp).resolve() / "db"
-                cluster.restore(private, head)
-                serve(private, args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
-                      args.audit_key, cluster)
+            # Build a verified shadow while another process owns the lease.
+            # Never serve a shadow without rechecking the authoritative head.
+            current = private = None
+            try:
+                while True:
+                    head = cluster.get("head")
+                    if head is None:
+                        raise ValueError("bootstrap cluster before serving")
+                    if cluster.head != head:
+                        stage = tempfile.TemporaryDirectory(dir=args.db)
+                        dest = Path(stage.name).resolve() / "db"
+                        cluster.restore(dest, head, private)
+                        if current:
+                            current.cleanup()
+                        current, private = stage, dest
+                    if cluster.acquire(expected=cluster.head):
+                        serve(private, args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
+                              args.audit_key, cluster)
+                        break
+                    time.sleep(1)
+            finally:
+                if current:
+                    current.cleanup()
     elif args.bootstrap:
         parser.error("--bootstrap requires --cluster")
     else:

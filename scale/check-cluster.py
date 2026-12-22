@@ -1,5 +1,6 @@
 """Start three disposable loopback etcd members and two independent Scale workspaces."""
 import json
+import base64
 import os
 import shutil
 from pathlib import Path
@@ -37,6 +38,13 @@ with tempfile.TemporaryDirectory() as temp:
             except OSError:
                 time.sleep(.1)
         assert not b.acquire()
+        if len(sys.argv) > 3:
+            from real_cluster import exercise
+            exercise(engine, root, urls[:3], Path(sys.argv[3]))
+            cfg["name"] = "following"
+            a = Cluster(cfg, engine)
+            b = Cluster(cfg, engine)
+            assert a.acquire()
         db = root / "one"
         def sql(db, query):
             return subprocess.check_output([engine, db], input=query.encode())
@@ -88,6 +96,28 @@ with tempfile.TemporaryDirectory() as temp:
                     work, state, root / f"unused{i}", "--cluster", config, "--engine", engine])
                 services.append(service)
                 if i == 1:
+                    def wait_for_shadow():
+                        generation = json.loads(base64.b64decode(
+                            b.manifest(b.get("head"))["wal"])[8:])["generation"]
+                        for _ in range(200):
+                            assert service.poll() is None and not (state / "scale.sock").exists()
+                            for ptr in work.glob("*/db/current-generation"):
+                                try:
+                                    if ptr.read_text() == generation:
+                                        return
+                                except FileNotFoundError:
+                                    pass
+                            time.sleep(.05)
+                        raise AssertionError("candidate missed current version")
+
+                    wait_for_shadow()
+                    with socket.socket(socket.AF_UNIX) as writer:
+                        writer.settimeout(20)
+                        writer.connect(str(root / "state0" / "scale.sock"))
+                        writer.sendall(b'{"sql":"INSERT INTO t VALUES(5)"}\n')
+                        with writer.makefile("rb") as stream:
+                            assert json.loads(stream.readline())["status"]
+                    wait_for_shadow()
                     services[0].kill()
                     services[0].wait()
                 for _ in range(600):
@@ -105,7 +135,7 @@ with tempfile.TemporaryDirectory() as temp:
                     if i == 0:
                         assert result["status"]
                     else:
-                        assert result["rows"] == [[1], [2], [3], [4]]
+                        assert result["rows"] == [[1], [2], [3], [4], [5]]
             print("gateway takeover across private workspaces OK")
         finally:
             for service in services:
