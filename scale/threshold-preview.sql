@@ -1,0 +1,10 @@
+SAVEPOINT before_move;
+SELECT SOLVE_THRESHOLDS(r.team,e.v,r.threshold,e.lo,e.hi,'B',12,'C',0) FROM ledger e JOIN rules r ON e.id=r.entry_id;
+SELECT PROJECT_THRESHOLDS(r.team,e.v,r.threshold,e.lo,e.hi,'B',12,'C',0) FROM ledger e JOIN rules r ON e.id=r.entry_id;
+UPDATE ledger SET v=12 WHERE id=1 AND v=8;
+UPDATE ledger SET v=7 WHERE id=2 AND v=11;
+ASSERT (SELECT SUM(v) FROM ledger)=19;
+ASSERT (SELECT SUM(v) FROM ledger WHERE v>=10)=12;
+ASSERT (SELECT COUNT(*) FROM ledger WHERE id=2 AND v>=9)=0;
+ROLLBACK TO before_move;
+ASSERT (SELECT v FROM ledger WHERE id=1)=8;

@@ -841,6 +841,8 @@ pub fn execute(
                 | "TRACE_SUM_ONCE"
                 | "SOLVE_SUM_ONCE"
                 | "SUM_BOUNDS_ONCE"
+                | "SOLVE_THRESHOLDS"
+                | "PROJECT_THRESHOLDS"
                 | "SOLVE_GROUPS"
                 | "PROJECT_GROUPS"
                 | "SOLVE_LEAD_ONCE"

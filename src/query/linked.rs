@@ -3,6 +3,111 @@ use super::solve::{Bounds, expression, integer, scalar};
 use super::*;
 use Value::Int;
 
+mod threshold;
+fn contribution(v: i64, t: i64) -> i128 {
+    if v >= t { v.into() } else { 0 }
+}
+// When all shared edits have the same footprint, choose their net delta x.
+// The remaining per-group edits are independent. Minimum edit counts change
+// only at cumulative capacities, movement is linear between these points.
+fn star(vars: &[(usize, i128, i128, Vec<usize>)], need: &[i128]) -> Option<Result<Path>> {
+    let shared = &vars.iter().find(|v| v.3.len() > 1)?.3;
+    let mut buckets = vec![Vec::new(); need.len() + 1];
+    let root = need.len();
+    let mut linked = vec![false; root];
+    for &i in shared {
+        linked[i] = true
+    }
+    for (id, l, h, g) in vars {
+        let i = if g.len() == 1 {
+            g[0]
+        } else if g == shared {
+            root
+        } else {
+            return None;
+        };
+        buckets[i].push((*id, -*l, *h));
+    }
+    let mut points = vec![0];
+    let mut plans = vec![];
+    for (i, b) in buckets.iter().enumerate() {
+        let mut sides = vec![];
+        for sign in [-1, 1] {
+            let mut caps: Vec<_> = b
+                .iter()
+                .map(|&(id, l, h)| (id, if sign < 0 { l } else { h }))
+                .collect();
+            caps.sort_by_key(|v| std::cmp::Reverse(v.1));
+            let mut sum = 0;
+            let mut prefix = vec![];
+            for (id, c) in caps {
+                if c == 0 {
+                    break;
+                }
+                sum += c;
+                prefix.push((sum, id));
+                if i == root {
+                    points.push(sign * sum)
+                } else if linked[i] {
+                    points.push(need[i] - sign * sum)
+                }
+            }
+            sides.push(prefix);
+        }
+        if i != root && linked[i] {
+            points.push(need[i])
+        }
+        plans.push(sides);
+    }
+    points.sort_unstable();
+    points.dedup();
+    if points.len().saturating_mul(plans.len()) > 2_000_000 {
+        return None;
+    }
+    let delta = |i: usize, x: i128| {
+        if i == root {
+            x
+        } else if linked[i] {
+            need[i] - x
+        } else {
+            need[i]
+        }
+    };
+    let mut best = None;
+    'candidate: for x in points {
+        let mut cost = (0usize, 0i128);
+        for (i, sides) in plans.iter().enumerate() {
+            let d = delta(i, x);
+            if d == 0 {
+                continue;
+            }
+            let caps = &sides[usize::from(d > 0)];
+            let k = caps.partition_point(|v| v.0 < d.abs());
+            if k == caps.len() {
+                continue 'candidate;
+            }
+            cost.0 += k + 1;
+            cost.1 += d.abs();
+        }
+        best = Some(best.map_or((cost, x), |v: ((usize, i128), i128)| v.min((cost, x))));
+    }
+    let Some(((_, movement), x)) = best else {
+        return Some(Err("no feasible linked adjustment within row bounds".into()));
+    };
+    let mut edits = vec![];
+    for (i, sides) in plans.iter().enumerate() {
+        let d = delta(i, x);
+        let mut prev = 0;
+        for &(total, id) in &sides[usize::from(d > 0)] {
+            if prev >= d.abs() {
+                break;
+            }
+            edits.push((id, (total.min(d.abs()) - prev) * d.signum()));
+            prev = total;
+        }
+    }
+    Some(Ok(Path { edits, movement }))
+}
 struct Item {
     key: Row,
     old: i64,
@@ -113,6 +218,11 @@ fn search(
         }
         return Err(impossible.into());
     }
+    if leader.is_none()
+        && let Some(result) = star(&vars, &need)
+    {
+        return result;
+    }
     // Larger capacities first for ranking. For equality, settle the most
     // coupled rows first and force the last contributor to each group.
     vars.sort_by_key(|(_, lo, hi, g)| std::cmp::Reverse((g.len(), hi - lo)));
@@ -196,6 +306,81 @@ fn search(
     best.ok_or_else(|| impossible.into())
 }
 
+// Exact targets have additive costs across connected components. Locked
+// records contribute to the baseline but cannot couple two decisions.
+fn components(items: &[Item], thresholds: &[Vec<i64>], need: &[i128]) -> Result<Path> {
+    let mut by_group = vec![vec![]; need.len()];
+    for (id, r) in items.iter().enumerate() {
+        if r.lo == r.hi {
+            continue;
+        }
+        for (&g, &t) in r.groups.iter().zip(&thresholds[id]) {
+            if r.hi >= t {
+                by_group[g].push(id)
+            }
+        }
+    }
+    let mut used = vec![false; items.len()];
+    let mut local = vec![None; need.len()];
+    let mut result = Path::default();
+    for seed in 0..need.len() {
+        if local[seed].is_some() || need[seed] == 0 {
+            continue;
+        }
+        let mut queue = vec![seed];
+        local[seed] = Some(0);
+        let mut rows = vec![];
+        let mut keys = vec![];
+        let mut gates = vec![];
+        let mut dynamic = false;
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let group = queue[cursor];
+            cursor += 1;
+            for &id in &by_group[group] {
+                if used[id] {
+                    continue;
+                }
+                used[id] = true;
+                let r = &items[id];
+                let mut groups = vec![];
+                let mut ts = vec![];
+                for (&g, &t) in r.groups.iter().zip(&thresholds[id]) {
+                    if t > r.hi {
+                        continue;
+                    }
+                    dynamic |= t > r.lo;
+                    let index = *local[g].get_or_insert_with(|| {
+                        queue.push(g);
+                        queue.len() - 1
+                    });
+                    groups.push(index);
+                    ts.push(t);
+                }
+                keys.push(id);
+                gates.push(ts);
+                rows.push(Item {
+                    key: vec![],
+                    old: r.old,
+                    lo: r.lo,
+                    hi: r.hi,
+                    groups,
+                });
+            }
+        }
+        let target = queue.iter().map(|&g| need[g]).collect();
+        let path = if dynamic {
+            threshold::solve(&rows, &gates, target)?
+        } else {
+            search(&rows, target, None, 0)?
+        };
+        result.movement += path.movement;
+        result
+            .edits
+            .extend(path.edits.into_iter().map(|(i, d)| (keys[i], d)));
+    }
+    Ok(result)
+}
 pub(super) struct Linked {
     pub group: usize,
     pub amount: usize,
@@ -203,6 +388,7 @@ pub(super) struct Linked {
     pub targets: BTreeMap<Value, i64>,
     pub leader: Option<Value>,
     pub report: bool,
+    threshold: Option<Scalar>,
 }
 impl Linked {
     pub fn bind(
@@ -212,6 +398,14 @@ impl Linked {
         amount: usize,
         fields: &[Field],
     ) -> Result<Option<Self>> {
+        let (threshold, args) = if matches!(name, "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS") {
+            if args.len() < 5 {
+                return Err("expected membership threshold, bounds and targets".into());
+            }
+            (Some(scalar(&args[0], fields)?), &args[1..])
+        } else {
+            (None, args)
+        };
         let mut targets = BTreeMap::new();
         let key = |arg: &FunctionArg| -> Result<Value> {
             let v = literal(expression(arg)?)?;
@@ -224,7 +418,7 @@ impl Linked {
             Ok(v)
         };
         let (leader, lo, hi) = match name {
-            "SOLVE_GROUPS" | "PROJECT_GROUPS" => {
+            "SOLVE_GROUPS" | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS" => {
                 if args.len() < 4 || args.len() % 2 != 0 {
                     return Err("expected lower, upper, group, target pairs".into());
                 }
@@ -252,6 +446,7 @@ impl Linked {
             bounds: Bounds::Interval(scalar(lo, fields)?, scalar(hi, fields)?),
             leader,
             targets,
+            threshold,
             report: name.starts_with("PROJECT"),
         }))
     }
@@ -279,10 +474,14 @@ impl Linked {
             state.extreme(0, Int(old), true);
             state.extreme(1, Int(lo), true);
             state.extreme(2, Int(hi), false);
+            if let Some(t) = &self.threshold {
+                state.extreme(3, Int(integer(t.get(&row)?.as_ref())?), false);
+            }
             seen += 1;
             Ok(())
         })?;
         let mut items = Vec::<Item>::new();
+        let mut thresholds: Vec<Vec<i64>> = vec![];
         let mut ids = BTreeMap::new();
         let mut totals = vec![];
         let (pairs, bytes) = groups.finish(|mut key, state| {
@@ -293,14 +492,21 @@ impl Linked {
             });
             let get = |i: usize| integer(&state.extrema[i].as_ref().unwrap().0);
             let (old, lo, hi) = (get(0)?, get(1)?, get(2)?);
-            totals[id] += i128::from(old);
+            let t = if self.threshold.is_some() {
+                get(3)?
+            } else {
+                i64::MIN
+            };
+            totals[id] += contribution(old, t);
             if let Some(item) = items.last_mut()
                 && item.key == key
             {
+                thresholds.last_mut().unwrap().push(t);
                 item.groups.push(id);
                 item.lo = item.lo.max(lo);
                 item.hi = item.hi.min(hi);
             } else {
+                thresholds.push(vec![t]);
                 items.push(Item {
                     key,
                     old,
@@ -335,12 +541,27 @@ impl Linked {
                 need[i] = i128::from(target) - totals[i];
             }
         }
-        let path = search(&items, need.clone(), leader, room)?;
+        let path = if leader.is_none() {
+            components(&items, &thresholds, &need)?
+        } else {
+            search(&items, need.clone(), leader, room)?
+        };
+        let mut entered = vec![0i64; ids.len()];
+        let mut exited = entered.clone();
+        let mut affected = vec![0i64; items.len()];
         let mut after = totals.clone();
         let mut touches = vec![0i64; ids.len()];
         for &(id, d) in &path.edits {
-            for &i in &items[id].groups {
-                after[i] += d;
+            let old = items[id].old;
+            let new = (i128::from(old) + d) as i64;
+            for (&i, &t) in items[id].groups.iter().zip(&thresholds[id]) {
+                if old < t && new < t {
+                    continue;
+                }
+                entered[i] += i64::from(old < t);
+                exited[i] += i64::from(new < t);
+                affected[id] += 1;
+                after[i] += contribution(new, t) - contribution(old, t);
                 touches[i] += 1;
             }
         }
@@ -355,23 +576,31 @@ impl Linked {
         }
         if let Some(out) = &mut sink {
             if self.report {
-                let names = [
+                let mut names = [
                     "group_key",
                     "old_total",
                     "delta",
                     "new_total",
                     "changed_rows",
                 ]
-                .map(String::from);
+                .map(String::from)
+                .to_vec();
+                if self.threshold.is_some() {
+                    names.extend(["entered".to_owned(), "exited".to_owned()]);
+                }
                 out(QueryOutput::Headings(&names))?;
                 for (key, &i) in &ids {
-                    out(QueryOutput::Row(&[
+                    let mut row = vec![
                         key.clone(),
                         wide(totals[i]),
                         wide(after[i] - totals[i]),
                         wide(after[i]),
                         Int(touches[i]),
-                    ]))?;
+                    ];
+                    if self.threshold.is_some() {
+                        row.extend([Int(entered[i]), Int(exited[i])]);
+                    }
+                    out(QueryOutput::Row(&row))?;
                 }
             } else {
                 let mut names = [
@@ -392,7 +621,7 @@ impl Linked {
                         Int(item.old),
                         wide(d),
                         wide(i128::from(item.old) + d),
-                        Int(item.groups.len() as i64),
+                        Int(affected[id]),
                     ];
                     row.extend(item.key.clone());
                     out(QueryOutput::Row(&row))?;
@@ -418,6 +647,29 @@ impl Linked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disjoint_ledgers() {
+        let mut rows = vec![];
+        let mut gates = vec![];
+        let mut need = vec![];
+        for i in 0..64 {
+            for groups in [vec![2 * i, 2 * i + 1], vec![2 * i], vec![2 * i + 1]] {
+                gates.push(vec![i64::MIN; groups.len()]);
+                rows.push(Item {
+                    key: vec![],
+                    old: 0,
+                    lo: -1_000_000_000,
+                    hi: 1_000_000_000,
+                    groups,
+                });
+            }
+            need.extend([1_500_000_000, 0]);
+        }
+        assert_eq!(
+            components(&rows, &gates, &need).unwrap().cost(),
+            (192, 128_000_000_000)
+        );
+    }
     #[test]
     fn large_shared_capacities() {
         let items = [3, 5, 7].map(|n| Item {

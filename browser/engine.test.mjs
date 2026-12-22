@@ -202,3 +202,15 @@ test('shared edits compensate other groups in a private simulation', async () =>
   assert.equal(r.lines.filter(s=>s==='ASSERT OK').length,6)
   assert.equal(r.files,undefined)
 })
+
+test('threshold migration counts entrants and exits without publishing edits', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('thresholds'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('threshold-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('B\t11\t1\t12\t2\t1\t1'))
+  assert.equal(r.lines.filter(s=>s==='ASSERT OK').length,4)
+  assert.equal(r.files,undefined)
+})
