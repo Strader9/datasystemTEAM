@@ -1,4 +1,5 @@
 use super::*;
+mod dynamic;
 
 struct Contribution<'a> {
     table: &'a str,
@@ -17,9 +18,6 @@ impl Linked {
         sink: Option<&mut OutputSink<'_>>,
         limit: usize,
     ) -> Result<Stats> {
-        if source.join_tests.is_empty() {
-            return Err("joint solve requires a join".into());
-        }
         let multi = !self.extras.is_empty();
         let mut sources = vec![];
         let mut physical = BTreeMap::new();
@@ -48,11 +46,10 @@ impl Linked {
             if key.contains(&(column - start)) {
                 return Err("cannot edit primary key".into());
             }
-            if let Some(prev) = physical.insert(table.clone(), column - start)
-                && prev != column - start
-            {
-                return Err("only one editable column per physical table".into());
-            }
+            physical
+                .entry(table.clone())
+                .or_insert_with(BTreeSet::new)
+                .insert(column - start);
             width = width.max(key.len());
             for i in &mut key {
                 *i += start
@@ -74,22 +71,29 @@ impl Linked {
             keys.push("source_table".to_owned());
             keys.extend((1..=width).map(|i| format!("key_{i}")));
         }
+        let columns = physical.values().any(|set| set.len() > 1);
+        if columns {
+            keys.push("source_column".into())
+        }
+        let mut changing = BTreeSet::new();
         // An edit is visible through every alias, including read-only aliases.
         let mut start = 0;
         let mut ids = BTreeMap::new();
         let mut scans = vec![];
         store.require_table_validation();
         for (table, end) in &source.inputs {
-            if let Some(offset) = physical.get(table) {
+            for offset in physical.get(table).into_iter().flatten() {
                 let col = start + offset;
-                if col == self.group
-                    || filter.is_some_and(|p| chain::depends(p, col))
+                if col == self.group {
+                    return Err("cannot edit group column".into());
+                }
+                if filter.is_some_and(|p| chain::depends(p, col))
                     || source
                         .join_tests
                         .iter()
                         .any(|(p, _, _)| chain::depends(p, col))
                 {
-                    return Err("joint and self-join edits require stable group, ON and WHERE across aliases".into());
+                    changing.insert((table.clone(), *offset));
                 }
             }
             if (start..*end).contains(&self.group) {
@@ -101,6 +105,12 @@ impl Linked {
                 scans.push(Stats::scan(table, &scan));
             }
             start = *end;
+        }
+        if !changing.is_empty() {
+            return dynamic::run(
+                &self, store, fields, &source, filter, sink, &sources, keys, width, columns,
+                &changing, ids, scans,
+            );
         }
         let mut groups = Groups::new(limit, 0);
         let mut seen = 0;
@@ -131,6 +141,9 @@ impl Linked {
                     k.extend(src.key.iter().map(|&i| row[i].clone()));
                     if multi {
                         k.resize(width + 1, Value::Null)
+                    }
+                    if columns {
+                        k.push(Value::Text(fields[src.column].name.clone()));
                     }
                     k.push(row[self.group].clone());
                     let state = groups.entry(k)?;
@@ -179,6 +192,7 @@ impl Linked {
             items,
             options,
             true,
+            None,
             scans,
             seen,
             format!("JointSolve pairs={pairs} spill_bytes={bytes}"),

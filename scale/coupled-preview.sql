@@ -1,0 +1,11 @@
+SAVEPOINT paired;
+SELECT SOLVE_JOINT(i.team,i.code,1,3,i.amount,4,4000000000,c.code,3,5,c.amount,2,2,'A',12) FROM invoices i JOIN credits c ON i.code=c.code;
+SELECT PROJECT_JOINT(i.team,i.code,1,3,i.amount,4,4000000000,c.code,3,5,c.amount,2,2,'A',12) FROM invoices i JOIN credits c ON i.code=c.code;
+SELECT TRACE_JOINT(i.team,i.code,1,3,i.amount,4,4000000000,c.code,3,5,c.amount,2,2,'A',12) FROM invoices i JOIN credits c ON i.code=c.code;
+UPDATE invoices SET code=3 WHERE id=1 AND code=1;
+UPDATE credits SET code=3 WHERE id=1 AND code=5;
+ASSERT (SELECT SUM(i.code+i.amount+c.code+c.amount) FROM invoices i JOIN credits c ON i.code=c.code)=12;
+ROLLBACK TO paired;
+ASSERT (SELECT COUNT(*) FROM invoices i JOIN credits c ON i.code=c.code)=0;
+ASSERT (SELECT code FROM invoices WHERE id=1)=1;
+ASSERT (SELECT code FROM credits WHERE id=1)=5;

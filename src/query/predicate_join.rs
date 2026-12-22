@@ -113,7 +113,7 @@ impl Stage<'_> {
         Ok(rows)
     }
 
-    fn stream(
+    pub(super) fn stream(
         self,
         prefix: Vec<Row>,
         right: bool,
@@ -158,6 +158,13 @@ pub(super) fn run(
     tests: Vec<(Predicate, bool, bool)>,
     emit: &mut crate::join::Emit<'_>,
 ) -> Result<Stats> {
+    if inputs.len() == 1 {
+        let table = &inputs[0].0;
+        return Ok(Stats::scan(
+            table,
+            &store.visit(table, IndexRanges::new(), None, emit)?,
+        ));
+    }
     let mut prefix = vec![];
     let mut scans = vec![];
     let mut work = 0;

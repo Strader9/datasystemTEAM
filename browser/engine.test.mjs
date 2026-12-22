@@ -266,3 +266,16 @@ test('joint plans distinguish physical tables and roll back both edits', async (
   assert.equal(r.lines.filter(line=>line==='ASSERT OK').length,4)
   assert.equal(r.files,undefined)
 })
+
+test('coupled aliases replay passive cells and roll back both keys', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('coupled'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('coupled-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('A\t0\t12\t12\t2\t2\t0'))
+  assert.ok(r.lines.includes('0\tA\tENTER\t0\t4\t4\tinvoices\t1\tamount'))
+  assert.equal(r.lines.filter(line=>line==='ASSERT OK').length,4)
+  assert.equal(r.files,undefined)
+})

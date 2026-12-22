@@ -35,7 +35,13 @@ fn joint_aliases_and_simulation() {
         "SELECT SOLVE_REJOIN(x.team,y.v,y.lo,y.hi,'A',6) {src};"
     ));
     assert!(s.contains("1\t2\t3\t5\t1\t1"), "{s}");
-    for sql in [format!("SELECT SOLVE_REJOIN(x.team,y.v,y.lo,y.hi,'A',6) {src} WHERE x.v>0;"),format!("SELECT SOLVE_JOINT(x.team,x.v,x.lo,x.hi,y.v,y.lo,4,'A',6) {src};"),"SELECT SOLVE_JOINT_LEAD(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A') FROM wages w JOIN bonuses b ON w.team=b.team;".to_string()]{assert!(!common::execute(&db,&sql,true).status.success(),"{sql}");}
+    assert_eq!(
+        q(&format!(
+            "SELECT SOLVE_REJOIN(x.team,y.v,y.lo,y.hi,'A',6) {src} WHERE x.v>0;"
+        )),
+        s
+    );
+    for sql in [format!("SELECT SOLVE_JOINT(x.team,x.v,x.lo,x.hi,y.v,y.lo,4,'A',6) {src};"),"SELECT SOLVE_JOINT_LEAD(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A') FROM wages w JOIN bonuses b ON w.team=b.team;".to_string()]{assert!(!common::execute(&db,&sql,true).status.success(),"{sql}");}
     q("UPDATE bonuses SET hi=4 WHERE id=1;");
     let s = q(
         "SELECT PROJECT_JOINT_LEAD(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A') FROM wages w JOIN bonuses b ON w.team=b.team;",

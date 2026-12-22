@@ -13,6 +13,31 @@ fn local(s: &Scalar, cols: &std::ops::Range<usize>) -> bool {
         Scalar::Arithmetic(a, _, b) => local(a, cols) && local(b, cols),
     }
 }
+fn fixed_plan(
+    items: &[Item],
+    options: &mut [Choices],
+    need: &[i128],
+    leader: Option<usize>,
+    rank: Option<usize>,
+    totals: &[i128],
+) -> Result<Path> {
+    if let (Some(main), Some(k)) = (leader, rank) {
+        optimize::fixed_rank(items, options, need, main, k)
+    } else if let Some(main) = leader {
+        search(
+            items,
+            need.to_vec(),
+            leader,
+            i128::from(i64::MAX) - totals[main],
+        )
+    } else {
+        let gates: Vec<_> = items
+            .iter()
+            .map(|r| vec![i64::MIN; r.groups.len()])
+            .collect();
+        components(items, &gates, need)
+    }
+}
 impl Linked {
     pub(super) fn rejoin(
         self,
@@ -183,6 +208,7 @@ impl Linked {
             items,
             options,
             stable,
+            None,
             scans,
             seen,
             format!("Rejoin candidates_and_checks={work}"),
@@ -190,7 +216,7 @@ impl Linked {
     }
     #[allow(clippy::too_many_arguments)]
     fn finish(
-        self,
+        &self,
         sink: Option<&mut OutputSink<'_>>,
         keys: Vec<String>,
         ids: &BTreeMap<Value, usize>,
@@ -198,6 +224,7 @@ impl Linked {
         items: Vec<Item>,
         mut options: Vec<Choices>,
         stable: bool,
+        precomputed: Option<Path>,
         scans: Vec<Stats>,
         seen: usize,
         label: String,
@@ -215,28 +242,15 @@ impl Linked {
                 }
             }
         } else {
-            for (k, t) in self.targets {
-                let i = lookup(&k)?;
+            for (k, &t) in &self.targets {
+                let i = lookup(k)?;
                 need[i] = i128::from(t) - totals[i];
             }
         }
-        let path = if stable {
-            let path = if let (Some(main), Some(k)) = (leader, self.rank) {
-                optimize::fixed_rank(&items, &mut options, &need, main, k)?
-            } else if let Some(main) = leader {
-                search(
-                    &items,
-                    need.clone(),
-                    leader,
-                    i128::from(i64::MAX) - totals[main],
-                )?
-            } else {
-                let gates: Vec<_> = items
-                    .iter()
-                    .map(|r| vec![i64::MIN; r.groups.len()])
-                    .collect();
-                components(&items, &gates, &need)?
-            };
+        let path = if let Some(path) = precomputed {
+            path
+        } else if stable {
+            let path = fixed_plan(&items, &mut options, &need, leader, self.rank, &totals)?;
             for &(id, d) in &path.edits {
                 options[id].insert(
                     (i128::from(items[id].old) + d) as i64,
@@ -254,22 +268,44 @@ impl Linked {
         let mut exited = entered.clone();
         let mut touches = entered.clone();
         let mut affected = vec![0i64; items.len()];
-        for &(id, d) in &path.edits {
+        // Unedited cells can enter or leave via other edits. Keep them
+        // in verification and provenance, never in the write proposal.
+        let mut effects = path.edits.clone();
+        let edited: BTreeSet<_> = effects.iter().map(|v| v.0).collect();
+        for (id, item) in items.iter().enumerate() {
+            if !edited.contains(&id)
+                && options[id]
+                    .get(&item.old)
+                    .is_some_and(|g| g != &item.groups)
+            {
+                effects.push((id, 0));
+            }
+        }
+        let by_column = keys.last().is_some_and(|n| n == "source_column");
+        let mut counted = BTreeSet::new();
+        for &(id, d) in &effects {
             let old = items[id].old;
             let v = (i128::from(old) + d) as i64;
             let before = &items[id].groups;
             let next = &options[id][&v];
-            for i in 0..ids.len() {
+            for i in before.iter().copied().chain(
+                next.iter()
+                    .copied()
+                    .filter(|g| before.binary_search(g).is_err()),
+            ) {
                 let was = before.binary_search(&i).is_ok();
                 let now = next.binary_search(&i).is_ok();
-                if !was && !now {
+                if (!was && !now) || (d == 0 && was == now) {
                     continue;
                 }
                 after[i] += i128::from(v) * i128::from(now) - i128::from(old) * i128::from(was);
-                entered[i] += i64::from(!was);
-                exited[i] += i64::from(!now);
                 affected[id] += 1;
-                touches[i] += 1;
+                let key = &items[id].key;
+                if !by_column || counted.insert((i, &key[..key.len() - 1])) {
+                    entered[i] += i64::from(!was);
+                    exited[i] += i64::from(!now);
+                    touches[i] += 1;
+                }
             }
         }
         if let (Some(k), Some(main)) = (self.rank, leader) {
@@ -300,12 +336,15 @@ impl Linked {
                 .to_vec();
                 names.extend_from_slice(&keys);
                 out(QueryOutput::Headings(&names))?;
-                for (step, &(id, d)) in path.edits.iter().enumerate() {
+                for (step, &(id, d)) in effects.iter().enumerate() {
                     let item = &items[id];
                     let v = (i128::from(item.old) + d) as i64;
                     for (k, &g) in ids {
                         let was = item.groups.binary_search(&g).is_ok();
                         let now = options[id][&v].binary_search(&g).is_ok();
+                        if d == 0 && was == now {
+                            continue;
+                        }
                         let change = match (was, now) {
                             (false, false) => continue,
                             (true, true) => "STAY",
@@ -315,7 +354,7 @@ impl Linked {
                         let old = if was { item.old } else { 0 };
                         let new = if now { v } else { 0 };
                         let mut row = vec![
-                            Int(step as i64 + 1),
+                            Int(if d == 0 { 0 } else { step as i64 + 1 }),
                             k.clone(),
                             Value::Text(change.into()),
                             Int(old),
@@ -349,7 +388,7 @@ impl Linked {
             &label,
             seen,
             if self.trace {
-                touches.iter().sum::<i64>() as usize
+                affected.iter().sum::<i64>() as usize
             } else if self.report {
                 ids.len()
             } else {
@@ -388,6 +427,11 @@ fn solve(
         n.saturating_add(c.len().saturating_mul(need.len()))
     });
     if cells > 4_000_000 {
+        if leader.is_none()
+            && let Some(result) = sparse::forced(items, options, need)
+        {
+            return result;
+        }
         return sparse::short_plan(items, options, need, leader, rank)
             .ok_or_else(|| "rejoin effect budget exceeded".into());
     }

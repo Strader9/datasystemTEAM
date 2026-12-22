@@ -110,6 +110,70 @@ pub(super) fn short_plan(
     best
 }
 
+// Propagate exact extrema for binary choices without constructing a
+// rows-by-groups matrix. Each edge is retired once. If unresolved rows
+// remain, zero residuals mean keeping all of them is optimal.
+pub(super) fn forced(items: &[Item], options: &[Choices], need: &[i128]) -> Option<Result<Path>> {
+    let mut bounds = vec![(0i128, 0i128); need.len()];
+    let mut edges = vec![vec![]; need.len()];
+    let mut moves = vec![];
+    let mut cells = 0usize;
+    for (id, (item, c)) in items.iter().zip(options).enumerate() {
+        if c.len() <= 1 {
+            continue;
+        }
+        if c.len() != 2 {
+            return None;
+        }
+        let (&v, g) = c.iter().find(|&(&v, _)| v != item.old)?;
+        let diff = difference(item, v, g);
+        cells += diff.len();
+        if cells > 2_000_000 {
+            return None;
+        }
+        for &(i, x) in &diff {
+            bounds[i].0 += x.min(0);
+            bounds[i].1 += x.max(0);
+            edges[i].push((moves.len(), x));
+        }
+        moves.push((id, i128::from(v) - i128::from(item.old), diff));
+    }
+    let mut fixed = vec![false; moves.len()];
+    let mut rest = need.to_vec();
+    let mut queue: Vec<_> = (0..need.len()).collect();
+    let mut path = Path::default();
+    while let Some(i) = queue.pop() {
+        let (lo, hi) = bounds[i];
+        if rest[i] < lo || rest[i] > hi {
+            return Some(Err("no feasible rejoin adjustment".into()));
+        }
+        if rest[i] != lo && rest[i] != hi {
+            continue;
+        }
+        let maximize = rest[i] == hi;
+        for (j, x) in std::mem::take(&mut edges[i]) {
+            if fixed[j] {
+                continue;
+            }
+            fixed[j] = true;
+            let take = (x > 0) == maximize;
+            let (id, d, diff) = &moves[j];
+            if take {
+                path.edits.push((*id, *d));
+                path.movement += d.abs();
+            }
+            for &(g, y) in diff {
+                bounds[g].0 -= y.min(0);
+                bounds[g].1 -= y.max(0);
+                if take {
+                    rest[g] -= y
+                }
+                queue.push(g);
+            }
+        }
+    }
+    rest.iter().all(|&n| n == 0).then_some(Ok(path))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +200,14 @@ mod tests {
             optimize::targets(&items, &options, &need).unwrap().cost(),
             (2, 2)
         );
+        let mut all = vec![1; n];
+        all[0] = (n - 1) as i128;
+        assert_eq!(
+            optimize::targets(&items, &options, &all).unwrap().cost(),
+            (n - 1, (n - 1) as i128)
+        );
+        all[0] -= 1;
+        assert!(optimize::targets(&items, &options, &all).is_err());
         let mut gaps = vec![1; n];
         gaps[0] = 0;
         assert_eq!(
