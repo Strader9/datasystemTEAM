@@ -32,6 +32,20 @@ enum OutputFormat {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    #[cfg(not(target_os = "wasi"))]
+    if args.next_if(|s| s == "--solve-quota").is_some() {
+        let usage = "expected --solve-quota COSTS.u32 K CHECKPOINT_DIR WORKERS";
+        let a = args.collect::<Vec<_>>();
+        if a.len() != 4 {
+            return Err(usage.into());
+        }
+        return solver::quota::command(
+            Path::new(&a[0]),
+            a[1].to_str().ok_or(usage)?.parse()?,
+            Path::new(&a[2]),
+            a[3].to_str().ok_or(usage)?.parse()?,
+        );
+    }
     if args.next_if(|s| s == "--solve-model").is_some() {
         if args.next().is_some() {
             return Err("expected --solve-model with JSON on stdin".into());

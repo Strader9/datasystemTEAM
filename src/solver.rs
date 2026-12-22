@@ -1,7 +1,10 @@
 //! SQL-independent executor for discrete effects and integer target vectors.
 use std::{cell::Cell, collections::BTreeMap};
+mod domains;
 mod frontier;
 mod model;
+#[cfg(not(target_os = "wasi"))]
+pub(crate) mod quota;
 pub(crate) use frontier::Frontier;
 pub(crate) use model::command;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -22,6 +25,7 @@ pub(crate) struct Limits {
     pub states: usize,
     pub steps: usize,
     disk: usize,
+    domain_cells: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -29,6 +33,7 @@ impl Default for Limits {
             states: 100_000,
             steps: 10_000_000,
             disk: 1 << 30,
+            domain_cells: 500_000,
         }
     }
 }
@@ -39,6 +44,7 @@ thread_local! {
 pub(crate) fn configure() -> Result<()> {
     let mut cfg = Limits::default();
     for (key, out) in [
+        ("DATASYSTEM_SOLVER_DOMAIN_CELLS", &mut cfg.domain_cells),
         ("DATASYSTEM_SOLVER_STATES", &mut cfg.states),
         ("DATASYSTEM_SOLVER_STEPS", &mut cfg.steps),
         ("DATASYSTEM_SOLVER_SPILL_BYTES", &mut cfg.disk),
@@ -124,6 +130,55 @@ pub(crate) fn execute(domains: Vec<Domain>, need: &[i128], goal: Goal) -> Result
     };
     let mut best: Option<Path> = None;
     let limits = limits();
+    // Incremental interval propagation. Exclude this variable's contribution
+    // when testing a choice, then immediately tighten bounds for later rows.
+    // Keep the implicit zero so early termination remains valid. A bounded
+    // pass count only weakens pruning, never changes feasibility.
+    for _ in 0..8 {
+        let mut changed = false;
+        for (_, effects, min, max) in &mut rows {
+            let before = effects.len();
+            effects.retain(|diff, d| {
+                if *d == 0 {
+                    return true;
+                }
+                let mut ahead = 0;
+                let mut possible = 0;
+                for i in 0..need.len() {
+                    let rest = need[i] - diff[i];
+                    let floor = low[i] - min[i];
+                    if rest > high[i] - max[i] {
+                        if rank.is_none() {
+                            return false;
+                        }
+                        ahead += 1;
+                    }
+                    if exact && rest < floor {
+                        return false;
+                    }
+                    possible += usize::from(rest > floor);
+                }
+                rank.is_none_or(|k| ahead < k && possible + 1 >= k)
+            });
+            if effects.len() == before {
+                continue;
+            }
+            for i in 0..need.len() {
+                let (a, b) = effects
+                    .keys()
+                    .fold((0i128, 0i128), |(a, b), x| (a.min(x[i]), b.max(x[i])));
+                changed |= a != min[i] || b != max[i];
+                low[i] += a - min[i];
+                high[i] += b - max[i];
+                min[i] = a;
+                max[i] = b;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    rows.retain(|r| r.1.len() > 1);
     rows.sort_by_key(|r| r.1.len());
     let mut suffix = vec![];
     if exact {
@@ -153,7 +208,9 @@ pub(crate) fn execute(domains: Vec<Domain>, need: &[i128], goal: Goal) -> Result
     }
     let mut states = Frontier::start(need.to_vec(), limits.states);
     let mut work = 0usize;
-    for (id, effects, min, max) in rows {
+    let mut disk = domains::Domains::prepare(&mut rows, limits.domain_cells)?;
+    for (id, mut effects, min, max) in rows {
+        disk.load(need.len(), &mut effects)?;
         for i in 0..need.len() {
             low[i] -= min[i];
             high[i] -= max[i]

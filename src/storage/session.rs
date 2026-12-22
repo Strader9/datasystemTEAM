@@ -85,7 +85,9 @@ impl Session {
             return Ok(());
         }
         #[cfg(not(target_os = "wasi"))]
-        for attempt in 0..2 {
+        let (_permit, attempts) = Transaction::admit(&self.base)?;
+        #[cfg(not(target_os = "wasi"))]
+        for attempt in 0..attempts {
             if self.publish(Transaction::optimistic(&self.base)?)? {
                 return Ok(());
             }

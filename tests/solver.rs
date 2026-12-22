@@ -6,10 +6,14 @@ use std::{
 };
 
 fn run(model: &Value, states: usize, bytes: usize, steps: usize) -> Output {
+    run_cells(model, states, bytes, steps, 500000)
+}
+fn run_cells(model: &Value, states: usize, bytes: usize, steps: usize, cells: usize) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
         .arg("--solve-model")
         .current_dir(dir.path())
+        .env("DATASYSTEM_SOLVER_DOMAIN_CELLS", cells.to_string())
         .env("TEMP", dir.path())
         .env("TMP", dir.path())
         .env("TMPDIR", dir.path())
@@ -47,6 +51,10 @@ fn standalone_model_and_budgets() {
     assert_eq!(a["edits"], b["edits"]);
     assert_eq!(a["movement"], b["movement"]);
     assert_eq!(a["spill_bytes"], 0);
+    let disk = ok(run_cells(&m, 100000, 1 << 24, 10000, 1));
+    assert_eq!(a["edits"], disk["edits"]);
+    assert!(disk["spill_bytes"].as_u64().unwrap() > 0);
+    assert!(!run_cells(&m, 100000, 1, 10000, 1).status.success());
     assert!(b["spill_bytes"].as_u64().unwrap() > 0);
     for (bytes, steps, why) in [(1, 10000, "spill budget"), (1 << 24, 1, "search budget")] {
         let failed = run(&m, 1, bytes, steps);
@@ -93,4 +101,40 @@ fn sql_spill_and_memory_match() {
             "{plan}"
         );
     }
+}
+#[test]
+fn quota_recovers_changed_blocks_and_rejects_corruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("costs");
+    let dir = tmp.path().join("runs");
+    let solve = || {
+        Command::new(env!("CARGO_BIN_EXE_datasystem_team"))
+            .arg("--solve-quota")
+            .arg(&input)
+            .arg("3")
+            .arg(&dir)
+            .arg("2")
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&input, [0; 11]).unwrap();
+    assert!(!solve().status.success());
+    let mut bytes = vec![255; (1 << 20) * 4 + 4];
+    bytes[..4].fill(0);
+    std::fs::write(&input, &bytes).unwrap();
+    let first = ok(solve());
+    assert_eq!(first["selected"], json!([0, 1, 2]));
+    assert_eq!(first["cost"], 8589934590u64);
+    assert_eq!(ok(solve())["reused"], 2);
+    bytes[(1 << 20) * 4..].fill(0);
+    std::fs::write(&input, &bytes).unwrap();
+    let changed = ok(solve());
+    assert_eq!(changed["selected"], json!([0, 1048576, 1]));
+    assert_eq!(changed["reused"], 1);
+    for run in std::fs::read_dir(&dir).unwrap() {
+        std::fs::write(run.unwrap().path(), b"torn").unwrap();
+    }
+    let out = solve();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid quota checkpoint"));
 }

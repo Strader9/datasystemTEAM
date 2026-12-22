@@ -74,8 +74,23 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    // Only replay self-contained SQL mutations. Never repeat client I/O or
-    // retry an error after the WAL commit point.
+    // Limit simultaneous speculative generations across processes. Never wait
+    // for admission under a writer/publication lock. Queued work skips replay.
+    #[cfg(not(target_os = "wasi"))]
+    fn admit(base: &Path) -> Result<(File, u32)> {
+        let first = std::process::id().wrapping_mul(2654435761) >> 31;
+        for slot in [first, 1 - first] {
+            let file = open_lock(&base.join(format!("writer-{slot}.lock")))?;
+            match file.try_lock() {
+                Ok(()) => return Ok((file, 2)),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        let file = open_lock(&base.join(format!("writer-{first}.lock")))?;
+        file.lock()?;
+        Ok((file, 0))
+    }
     #[cfg(not(target_os = "wasi"))]
     fn pause_after_collision(attempt: u32) {
         // No locks or staged generation survive the failed try_commit.
@@ -87,9 +102,14 @@ impl Transaction {
 
     pub fn autocommit<T>(base: &Path, apply: impl Fn(&Store) -> Result<T>) -> Result<T> {
         #[cfg(not(target_os = "wasi"))]
-        {
+        let (_permit, attempts) = {
             fs::create_dir_all(base)?;
-            for attempt in 0..2 {
+            Self::admit(base)?
+        };
+        // Only replay self-contained mutations before the WAL commit point.
+        #[cfg(not(target_os = "wasi"))]
+        {
+            for attempt in 0..attempts {
                 let tx = Self::optimistic(base)?;
                 let result = apply(&tx.store)?;
                 if tx.try_commit()? {

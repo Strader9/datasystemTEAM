@@ -19,7 +19,7 @@ function run(sql,args=[db]){
     child.stdin.end(sql)
   })
 }
-const writers=8, rounds=8, readers=4, samples=80
+const writers=16, rounds=6, readers=8, samples=100
 const read='SELECT a,b FROM balances;\n'
 try {
   await run('CREATE TABLE balances(id INT PRIMARY KEY,a INT,b INT); INSERT INTO balances VALUES(1,0,100);')

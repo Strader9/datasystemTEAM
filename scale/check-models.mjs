@@ -35,7 +35,7 @@ for(let i=0;i<48;i++){
   if(isFinite(best)) feasible++
   for(const limit of ['100000','2']){
     const out=spawnSync(exe,['--solve-model'],{input,encoding:'utf8',windowsHide:true,
-      env:{...process.env,DATASYSTEM_SOLVER_STATES:limit}})
+      env:{...process.env,DATASYSTEM_SOLVER_DOMAIN_CELLS:limit,DATASYSTEM_SOLVER_STATES:limit}})
     if(!isFinite(best)){
       assert.notEqual(out.status,0)
       assert.match(out.stderr,/no feasible rejoin adjustment/)
@@ -60,3 +60,13 @@ for(let i=0;i<48;i++){
 }
 assert.ok(spills>0)
 console.log({models:48,feasible,spills})
+// Removing B because nobody can offset its third coordinate makes A
+// impossible on the next pass. The single expansion budget is insufficient
+// to discover this by enumerating both choices of A.
+const cascade=spawnSync(exe,['--solve-model'],{encoding:'utf8',windowsHide:true,
+  env:{...process.env,DATASYSTEM_SOLVER_STEPS:'1'},
+  input:JSON.stringify({goal:'exact',target:[1,0,0],variables:[
+    [{delta:1,effects:[1,1,0]}],[{delta:1,effects:[0,-1,1]}]
+  ]})})
+assert.notEqual(cascade.status,0)
+assert.match(cascade.stderr,/no feasible rejoin adjustment/)
