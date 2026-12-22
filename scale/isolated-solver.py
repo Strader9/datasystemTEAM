@@ -11,6 +11,8 @@ parser.add_argument("--engine", type=Path, default=Path("target/release/datasyst
 parser.add_argument("--memory-mib", type=int, default=256)
 parser.add_argument("--cpu-seconds", type=int, default=300)
 parser.add_argument("--cores", type=int, default=1)
+parser.add_argument("--reserve-cores", type=int, default=0)
+parser.add_argument("--open-files", type=int, default=256)
 parser.add_argument("--file-mib", type=int, default=512)
 parser.add_argument("--pool", type=Path, help="shared admission directory for solver processes")
 parser.add_argument("--slots", type=int, default=1)
@@ -24,6 +26,11 @@ if not command or command[0] not in ("--solve-stream", "--solve-quota", "--solve
     parser.error("expected -- followed by a Scale solver command")
 if min(args.memory_mib, args.cpu_seconds, args.cores, args.file_mib, args.wall_seconds, args.slots) < 1:
     parser.error("limits must be positive")
+cpus = sorted(os.sched_getaffinity(0))
+if not 0 <= args.reserve_cores < len(cpus) or args.open_files < 16:
+    parser.error("leave at least one solver CPU and 16 file descriptors")
+cpus = cpus[args.reserve_cores:]
+slot = 0
 if args.pool:
     args.pool.mkdir(mode=0o700, parents=True, exist_ok=True)
     for i in range(args.slots):
@@ -33,6 +40,7 @@ if args.pool:
         except BlockingIOError:
             lease.close()
             continue
+        slot = i
         os.set_inheritable(lease.fileno(), True)
         break
     else:
@@ -41,9 +49,11 @@ if args.pool:
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.alarm(args.wall_seconds)
 os.nice(10)
-os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:args.cores])
+start = (slot * args.cores) % len(cpus)
+os.sched_setaffinity(0, (cpus[start:] + cpus[:start])[:args.cores])
 for kind, limit in ((resource.RLIMIT_AS, args.memory_mib << 20),
                     (resource.RLIMIT_CPU, args.cpu_seconds),
+                    (resource.RLIMIT_NOFILE, args.open_files),
                     (resource.RLIMIT_FSIZE, args.file_mib << 20)):
     soft, hard = resource.getrlimit(kind)
     cap = min(x for x in (soft, hard, limit) if x != resource.RLIM_INFINITY)

@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import time
 import fcntl
 from pathlib import Path
 import resource
@@ -46,7 +47,17 @@ with tempfile.TemporaryDirectory() as tmp:
     blocked = cmd.copy()
     blocked[blocked.index(costs)] = fifo
     blocked[blocked.index("--wall-seconds") + 1] = "1"
-    assert subprocess.run(blocked, timeout=10).returncode == -signal.SIGALRM
+    cpus = sorted(os.sched_getaffinity(0))
+    reserve = int(len(cpus) > 1)
+    blocked[2:2] = ["--reserve-cores", str(reserve), "--open-files", "64"]
+    with subprocess.Popen(blocked) as busy_solver:
+        for _ in range(100):
+            if resource.prlimit(busy_solver.pid, resource.RLIMIT_NOFILE)[0] == 64:
+                break
+            time.sleep(.005)
+        assert resource.prlimit(busy_solver.pid, resource.RLIMIT_NOFILE)[0] == 64
+        assert os.sched_getaffinity(busy_solver.pid) == {cpus[reserve]}
+        assert busy_solver.wait(timeout=10) == -signal.SIGALRM
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as solver:
         for i in range(2, 22):
             sql(f"INSERT INTO t VALUES({i});")

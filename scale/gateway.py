@@ -13,7 +13,7 @@ import uuid
 
 import standby
 import tempfile
-from guard import Audit, projection
+from guard import Audit
 from cluster import Cluster
 
 
@@ -99,14 +99,21 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                         role = roles.get(str(uid))
                         with conn.makefile("rb") as stream:
                             data = stream.readline(1048577)
-                        if isinstance(role, dict) and len(data) <= 1048576 and data.endswith(b"\n"):
-                            try:
-                                data = projection(role, data) + b"\n"
-                                role = "reader"
-                            except (KeyError, TypeError, ValueError, AttributeError):
-                                role = None
-                        if role in ("reader", "writer") and len(data) <= 1048576 and data.endswith(b"\n"):
-                            mode = "--request-read-only" if role == "reader" else "--request"
+                        scoped = isinstance(role, dict)
+                        if (scoped or role in ("reader", "writer")) and len(data) <= 1048576 and data.endswith(b"\n"):
+                            if scoped:
+                                try:
+                                    data = json.dumps({"policy": role, "request": json.loads(data)}).encode()
+                                except (ValueError, RecursionError):
+                                    audit("finished", status="denied", **tag)
+                                    try:
+                                        conn.sendall(b'{"error":"denied"}\n')
+                                    except OSError:
+                                        audit("delivery_failed", **tag)
+                                    continue
+                                role, mode = "projection", "--request-scoped"
+                            else:
+                                mode = "--request-read-only" if role == "reader" else "--request"
                             audit("dispatch", role=role, size=len(data), **tag)
                             if cluster:
                                 cluster.fence()
@@ -115,7 +122,7 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                                 if proc.returncode < 0 or b"outcome uncertain" in proc.stderr:
                                     status = "uncertain"
                                 else:
-                                    status = "rejected" if b"42501:" in proc.stderr else "failed"
+                                    status = ("denied" if scoped else "rejected") if b"42501:" in proc.stderr else "failed"
                                 result = {"error": status}
                             else:
                                 result = json.loads(proc.stdout)
@@ -141,13 +148,16 @@ if __name__ == "__main__":
     parser.add_argument("--audit-key", type=Path)
     parser.add_argument("--cluster", type=Path)
     parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     if not args.db.is_dir() or not args.state.is_dir():
         parser.error("expected an existing database and service state directory")
     os.umask(0o077)
     if args.cluster:
         cluster = Cluster(json.loads(args.cluster.read_text()), args.engine.resolve())
-        if args.bootstrap:
+        if args.preflight:
+            print(json.dumps(cluster.preflight()))
+        elif args.bootstrap:
             if not cluster.acquire():
                 raise RuntimeError("cluster already has a leader")
             if cluster.get("head") is not None:
@@ -168,10 +178,12 @@ if __name__ == "__main__":
                     if cluster.head != head:
                         stage = tempfile.TemporaryDirectory(dir=args.db)
                         dest = Path(stage.name).resolve() / "db"
-                        cluster.restore(dest, head, private)
+                        cluster.restore(dest, cluster.next_commit(head), private)
                         if current:
                             current.cleanup()
                         current, private = stage, dest
+                        if cluster.head != head:
+                            continue
                     if cluster.acquire(expected=cluster.head):
                         serve(private, args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
                               args.audit_key, cluster)
@@ -180,8 +192,8 @@ if __name__ == "__main__":
             finally:
                 if current:
                     current.cleanup()
-    elif args.bootstrap:
-        parser.error("--bootstrap requires --cluster")
+    elif args.bootstrap or args.preflight:
+        parser.error("--bootstrap and --preflight require --cluster")
     else:
         serve(args.db.resolve(), args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
               args.audit_key)

@@ -38,6 +38,14 @@ with tempfile.TemporaryDirectory() as temp:
             except OSError:
                 time.sleep(.1)
         assert not b.acquire()
+        assert len(a.preflight()["members"]) == 3
+        duplicate = Cluster(dict(cfg, servers=[urls[0], urls[1], urls[0]]), engine)
+        try:
+            duplicate.preflight()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("duplicate member accepted")
         if len(sys.argv) > 3:
             from real_cluster import exercise
             exercise(engine, root, urls[:3], Path(sys.argv[3]))
@@ -51,13 +59,24 @@ with tempfile.TemporaryDirectory() as temp:
         sql(db, "CREATE TABLE t(id INT); INSERT INTO t VALUES(1);")
         assert a.acquire(True)
         a.publish(db)
+        baseline = root / "baseline"
+        b.restore(baseline, b.get("head"))
         sql(db, "INSERT INTO t VALUES(2);")
         a.publish(db)
         total = sum(map(len, json.loads(a.head)["pages"].values()))
         assert 0 < a.uploaded < total
         print("incremental", a.uploaded, "of", total, flush=True)
         other = root / "two"
-        b.restore(other, b.get("head"))
+        gap = Cluster(dict(cfg, name="empty"), engine)
+        gap.head = b.head
+        try:
+            gap.next_commit(a.head)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("skipped missing WAL link")
+        assert b.next_commit(a.head) == a.head
+        b.restore(other, b.next_commit(b.get("head")), baseline)
         assert sql(other, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n"
         procs[0].terminate()
         procs[0].wait()

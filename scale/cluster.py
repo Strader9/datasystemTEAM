@@ -60,6 +60,32 @@ class Cluster:
                     raise
         raise ConnectionError("no available quorum endpoint")
 
+    def preflight(self):
+        """Read each configured endpoint directly, without failover hiding bad routing."""
+        original = self.servers
+        members = set()
+        clusters = set()
+        try:
+            for endpoint in original:
+                self.servers = [endpoint]
+                header = self.call("kv/range", {"key": self.key("head"), "keys_only": True})["header"]
+                members.add(header["member_id"])
+                clusters.add(header["cluster_id"])
+        finally:
+            self.servers = original
+        if len(clusters) != 1 or len(members) < 3 or len(members) != len(original):
+            raise ValueError("expected at least three distinct members of one cluster")
+        return {"cluster": clusters.pop(), "members": sorted(members)}
+
+    def next_commit(self, latest):
+        if not self.head or latest == self.head:
+            return latest
+        parent = digest(self.head)
+        head = self.get("next/" + parent)
+        if not head or json.loads(head).get("parent") != parent:
+            raise ValueError("broken WAL history, restore a new verified baseline")
+        return head
+
     def key(self, name):
         return enc((self.prefix + name).encode())
 
@@ -121,7 +147,7 @@ class Cluster:
             if not self.put(name, part, [self.compare(name, None)]) and self.get(name) != part:
                 raise ValueError("manifest collision")
             chunks.append(tag)
-        return json.dumps(dict(version=record["version"], chunks=chunks)).encode()
+        return json.dumps(dict(version=record["version"], parent=record["parent"], chunks=chunks)).encode()
 
     def upload_batch(self, pending):
         if not pending:
@@ -183,11 +209,18 @@ class Cluster:
                     if len(pending) == 64:
                         self.upload_batch(pending)
         self.upload_batch(pending)
-        record = dict(version=uuid.uuid4().hex, wal=enc(wal), pages=pages)
+        parent = digest(self.head) if self.head else None
+        record = dict(version=uuid.uuid4().hex, parent=parent, wal=enc(wal), pages=pages)
         head = self.pack(record)
         if len(head) > 400000:
             raise ValueError("experimental cluster manifest limit")
-        if not self.put("head", head, [self.compare("leader", self.token), self.compare("head", self.head)]):
+        conditions = [self.compare("leader", self.token), self.compare("head", self.head)]
+        writes = [{"request_put": {"key": self.key("head"), "value": enc(head)}}]
+        if parent:
+            link = "next/" + parent
+            conditions.append(self.compare(link, None))
+            writes.append({"request_put": {"key": self.key(link), "value": enc(head)}})
+        if not self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded"):
             raise RuntimeError("publication fenced")
         self.head = head
         self.previous = record

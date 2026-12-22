@@ -52,12 +52,18 @@ def exercise(engine, root, servers, retail):
         f.seek(0)
         f.write(bytes([byte[0] ^ 1]))
     assert primary.acquire(True)
+    history = Cluster(cfg, engine)
+    history.head = replica.head
     for i, value in enumerate(daily.values(), 1):
         run(source, sql=f"INSERT INTO dailychecks VALUES({i},{value});")
         primary.publish(source)
         assert primary.uploaded < 10
         if i == 5:
             break
+    for _ in range(5):
+        assert history.head != primary.head
+        history.head = history.next_commit(primary.head)
+    assert history.head == primary.head
     new = root / "updated"
     replica.restore(new, replica.get("head"), old)
     assert replica.reused > 5000 and 0 < replica.fetched < 30

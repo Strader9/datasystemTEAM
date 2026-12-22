@@ -281,6 +281,9 @@ pub(super) fn committed(base: &Path) -> Result<PathBuf> {
 fn suspicious(file: &Path, img: &Image) -> bool {
     !fs::metadata(file).is_ok_and(|m| m.len() == img.len && m.modified().ok() == Some(img.modified))
 }
+fn missing_or_short(file: &Path, img: &Image) -> bool {
+    !fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() == img.len)
+}
 fn verified(file: &Path, img: &Image) -> Result<bool> {
     if !file.is_file() {
         return Ok(false);
@@ -354,7 +357,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
     for (name, img) in &m.files {
         let dest = root.join(name);
         let source = redo.join(name);
-        if !full && !suspicious(&dest, img) {
+        if !full && !suspicious(&dest, img) && !missing_or_short(&source, img) {
             continue;
         }
         let live_ok = verified(&dest, img)?;
@@ -364,7 +367,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
                 dest.clone(),
             ));
         }
-        if (full || !live_ok) && !verified(&source, img)? {
+        if !verified(&source, img)? {
             images.push((reconstruct(stage.path(), &source, &dest, img)?, source));
         }
     }
@@ -433,15 +436,17 @@ fn predates_boot(base: &Path) -> bool {
 pub(super) fn recover(base: &Path) -> Result<()> {
     if let Some((m, _, degraded)) = inspect(base)? {
         let root = base.join(&m.generation);
+        let redo = dir(base, &m.generation);
         let reboot = predates_boot(base);
         if reboot
             || degraded
             || !root.is_dir()
+            || (!m.files.is_empty() && !redo.join(".journal").is_file())
             || fs::read(base.join("current-generation")).ok().as_deref()
                 != Some(m.generation.as_bytes())
-            || m.files
-                .iter()
-                .any(|(name, img)| suspicious(&root.join(name), img))
+            || m.files.iter().any(|(name, img)| {
+                suspicious(&root.join(name), img) || missing_or_short(&redo.join(name), img)
+            })
         {
             repair(base, reboot)?;
         }

@@ -118,6 +118,35 @@ fn replay_repairs_pages_and_survives_a_second_crash() {
 }
 
 #[test]
+fn normal_open_restores_truncated_and_missing_redo_without_pointer_loss() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    query(
+        &db,
+        "CREATE TABLE t(k INT); INSERT INTO t VALUES(17);",
+        true,
+    );
+    let name = fs::read_to_string(db.join("current-generation")).unwrap();
+    let redo = db.join(name.replace(".generation-", ".redo-"));
+    let schema = fs::read_dir(&redo)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|file| file.extension().is_some_and(|ext| ext == "schema"))
+        .unwrap();
+    let original = fs::read(&schema).unwrap();
+    for truncate in [true, false] {
+        if truncate {
+            fs::write(&schema, &original[..1]).unwrap();
+        } else {
+            fs::remove_file(&schema).unwrap();
+        }
+        assert_eq!(query(&db, "SELECT k FROM t;", true), "k\n17\n");
+        assert_eq!(fs::read(&schema).unwrap(), original);
+    }
+}
+
+#[test]
 fn complementary_torn_pages_rebuild_both_files() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();

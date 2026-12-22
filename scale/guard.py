@@ -1,37 +1,9 @@
-"""Restricted projection requests and optional keyed audit verification."""
+"""Optional keyed audit verification."""
 import hashlib
 import hmac
 import json
 import os
-import re
 import stat
-
-
-def projection(policy, data):
-    request = json.loads(data)
-    if set(request) != {"table", "columns"}:
-        raise ValueError("projection requires only table and columns")
-    table, columns = request["table"], request["columns"]
-    if set(policy) != {"select"}:
-        raise ValueError("unknown policy option")
-    allowed = policy["select"].get(table, [])
-    filters = {}
-    if isinstance(allowed, dict):
-        if set(allowed) != {"columns", "where"} or not isinstance(allowed["where"], dict) or not allowed["where"]:
-            raise ValueError("missing row restriction")
-        filters = allowed["where"]
-        allowed = allowed["columns"]
-    if (not isinstance(allowed, list) or not isinstance(columns, list) or not columns
-            or not all(isinstance(x, str) and re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", x)
-                       for x in [table, *columns, *filters]) or not set(columns) <= set(allowed)):
-        raise ValueError("unauthorized projection")
-    names = ",".join('"' + x + '"' for x in columns)
-    sql = f'SELECT {names} FROM "{table}"'
-    if filters:
-        if any(type(v) not in (int, str) for v in filters.values()):
-            raise ValueError("invalid filter value")
-        sql += " WHERE " + " AND ".join(f'"{name}"=?' for name in filters)
-    return json.dumps({"sql": sql, "params": list(filters.values())}).encode()
 
 
 class Audit:

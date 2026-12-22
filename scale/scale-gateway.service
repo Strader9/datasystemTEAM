@@ -1,0 +1,24 @@
+[Unit]
+Description=Scale clustered request gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=scale
+Group=scale
+WorkingDirectory=/opt/scale
+StateDirectory=scale-work
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/scale/scale/gateway.py /var/lib/scale-work /var/lib/scale-state /var/lib/scale-work/unused --cluster /etc/scale/cluster.json --audit-key /etc/scale/audit.key
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/scale-state
+
+[Install]
+WantedBy=multi-user.target

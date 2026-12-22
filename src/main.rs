@@ -34,15 +34,18 @@ enum OutputFormat {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
-    let reader = args.next_if(|s| s == "--request-read-only").is_some();
-    if reader || args.next_if(|s| s == "--request").is_some() {
+    let scoped = args.next_if(|s| s == "--request-scoped").is_some();
+    let reader = !scoped && args.next_if(|s| s == "--request-read-only").is_some();
+    if scoped || reader || args.next_if(|s| s == "--request").is_some() {
         let dir = args.next().ok_or("expected --request DIRECTORY")?;
         if args.next().is_some() {
             return Err("expected --request DIRECTORY".into());
         }
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
-        let result = if reader {
+        let result = if scoped {
+            request::scoped(Path::new(&dir), &text)?
+        } else if reader {
             request::authorized(Path::new(&dir), &text, true)?
         } else {
             request::run(Path::new(&dir), &text)?

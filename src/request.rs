@@ -133,6 +133,87 @@ pub(crate) fn run(directory: &Path, text: &str) -> Result<Json> {
     authorized(directory, text, false)
 }
 
+// The trusted host supplies policy separately from the client's projection.
+pub(crate) fn scoped(directory: &Path, text: &str) -> Result<Json> {
+    use std::collections::BTreeMap;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        policy: Policy,
+        request: Projection,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        select: BTreeMap<String, Grant>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Grant {
+        Columns(Vec<String>),
+        Rows {
+            columns: Vec<String>,
+            #[serde(rename = "where")]
+            predicates: BTreeMap<String, Json>,
+        },
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Projection {
+        table: String,
+        columns: Vec<String>,
+        limit: Option<usize>,
+        cursor: Option<String>,
+    }
+    fn ident(s: &str) -> bool {
+        s.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
+            && !s.is_empty()
+    }
+    let denied = "42501: projection denied";
+    let Envelope { policy, request: r } = serde_json::from_str(text).map_err(|_| denied)?;
+    let mut sql = String::from("SELECT ");
+    let mut params = Vec::new();
+    let grant = policy.select.get(&r.table).ok_or(denied)?;
+    let allowed = match grant {
+        Grant::Columns(c) | Grant::Rows { columns: c, .. } => c,
+    };
+    if !ident(&r.table)
+        || r.columns.is_empty()
+        || r.columns.iter().any(|c| !ident(c) || !allowed.contains(c))
+    {
+        return Err(denied.into());
+    }
+    sql.push_str(&format!(
+        "\"{}\" FROM \"{}\"",
+        r.columns.join("\",\""),
+        r.table
+    ));
+    if let Grant::Rows { predicates, .. } = grant {
+        if predicates.is_empty() {
+            return Err(denied.into());
+        }
+        for (column, value) in predicates {
+            if !ident(column) || !(value.is_string() || value.is_i64()) {
+                return Err(denied.into());
+            }
+            sql.push_str(if params.is_empty() {
+                " WHERE "
+            } else {
+                " AND "
+            });
+            sql.push_str(&format!("\"{column}\"=?"));
+            params.push(value);
+        }
+    }
+    authorized(
+        directory,
+        &json!({"sql":sql,"params":params,"cursor":r.cursor,"limit":r.limit}).to_string(),
+        true,
+    )
+}
+
 pub(crate) fn authorized(directory: &Path, text: &str, read_only: bool) -> Result<Json> {
     let mut req: Request = serde_json::from_str(text)?;
     let _guard = platform::constrain(req.compact);

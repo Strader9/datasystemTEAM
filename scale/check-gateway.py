@@ -57,6 +57,12 @@ with tempfile.TemporaryDirectory() as tmp:
         read = "SELECT id FROM t ORDER BY id"
         assert request(read)["error"] == "denied"
         role({"select": {"t": ["id"]}})
+        with socket.socket(socket.AF_UNIX) as malformed:
+            malformed.settimeout(10)
+            malformed.connect(str(state / "scale.sock"))
+            malformed.sendall(b"{bad json}\n")
+            with malformed.makefile("rb") as stream:
+                assert json.loads(stream.readline())["error"] == "denied"
         assert request({"table": "t", "columns": ["id"]})["rows"] == [[1]]
         assert request({"table": "t", "columns": ["secret"]})["error"] == "denied"
         assert request({"table": "x", "columns": ["id"]})["error"] == "denied"
@@ -85,7 +91,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request({"table": "t", "columns": ["id"]})["error"] == "denied"
         records = events()
         assert len({e["epoch"] for e in records}) == 2
-        assert sum(e["event"] == "finished" for e in records) == 14
+        assert sum(e["event"] == "finished" for e in records) == 15
         assert sum(e["event"] == "replicated" for e in records) == 4
         Audit(state, key)
         tampered = state / "tampered"
