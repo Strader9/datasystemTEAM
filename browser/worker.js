@@ -82,7 +82,7 @@ async function dispatch(url, body) {
       const r=terminal.vm.step(q.sql, changed ? snapshot.files : undefined)
       if (changed) terminal.snapshot=snapshot
       await save(name,terminal.snapshot,r.files,r.access)
-      if (!r.transaction) terminal.vm=null
+      if (!r.transaction) {terminal.vm=null;terminal.snapshot=null}
       return {session:terminal.id,transaction:r.transaction,output:text(r),truncated:r.count>r.lines.length}
     } catch(error) {terminal=null;throw Object.assign(error,{status:410})}
   }

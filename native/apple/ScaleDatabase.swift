@@ -17,6 +17,17 @@ public struct ScaleDatabase {
         try call(sql) { scale_sql($0, $1) }
     }
 
+    public func request(_ sql: String, params: [Any] = [], offset: UInt64 = 0,
+                        limit: UInt32? = nil, rowBytes: UInt32? = nil,
+                        generation: String? = nil) throws -> [String: Any] {
+        var payload: [String: Any] = ["sql": sql, "params": params, "offset": offset]
+        if let limit = limit { payload["limit"] = limit }
+        if let rowBytes = rowBytes { payload["row_bytes"] = rowBytes }
+        if let generation = generation { payload["generation"] = generation }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try call(String(decoding: data, as: UTF8.self)) { scale_request($0, $1) }
+    }
+
     public func batch(_ sql: String) throws -> [String: Any] {
         try call(sql) { scale_batch($0, $1) }
     }

@@ -9,8 +9,8 @@
 | WebKit、Chromium、Firefox | 375×667、390×844、820×1180、1024×768 触控视口，建表写入、刷新后查询和页面宽度检查。Chromium 还测试了断网重载 |
 | iOS ARM64、iOS 模拟器 ARM64 和 x86-64 | 构建静态库，待 Xcode 链接及真机验证 |
 | Android ARM64 | 构建静态库，待 NDK 链接和真机验证 |
-| Linux ARM64 musl | 构建静态 CLI 和静态库，待目标设备验证 |
-| macOS ARM64 和 x86-64、Windows ARM64 和 x86、Linux ARMv7、RISC-V 64、s390x、FreeBSD x86-64 | Rust 目标编译检查，未验证最终链接和运行 |
+| Linux ARM64 musl、ARMv7、LoongArch64、PowerPC64、RISC-V 64 | QEMU 用户态跨架构读写，待目标设备验证 |
+| macOS ARM64 和 x86-64、Windows ARM64 和 x86、Linux s390x、FreeBSD x86-64 | Rust 目标编译检查，未验证最终链接和运行 |
 
 范围限于 Scale。各系统的锁、原子文件替换和持久化语义可能不同。跨系统测试为依次关闭和打开同一目录，不支持据此推断跨系统同时写入安全。裸机、无标准库目标和任意网络文件系统未覆盖。
 
@@ -77,3 +77,52 @@ let first = try db.page("SELECT * FROM items ORDER BY id", offset: 0, limit: 50)
 ## 自动验证
 
 [兼容性工作流](.github/workflows/scale.yml) 包含 Linux、macOS、Windows、iOS、Android、WebAssembly 和其他目标的分级检查。运行浏览器测试需要 Playwright 及对应浏览器。先生成 dist，再运行 `node browser/mobile.cjs webkit`，也可将 webkit 替换成 chromium 或 firefox。已安装 Chrome 时可设置 `SCALE_CHROMIUM_CHANNEL=chrome`。触控视口模拟不能覆盖真机键盘、后台回收和系统安装行为。
+
+## 参数绑定和恢复读取
+
+原生命令 `datasystem_team --request DIRECTORY` 从标准输入读取一个 UTF-8 JSON 对象。请求支持单条 SELECT、INSERT、UPDATE 或 DELETE。用问号绑定值，类型为有符号 64 位整数或文本。表名、列名和 SQL 结构由调用者提供。字符串和注释内的问号不参与绑定，不支持编号占位符、浮点数、布尔值和 NULL 参数。
+
+```json
+{"sql":"SELECT id,name FROM items WHERE id>? ORDER BY id","params":[0],"limit":50,"row_bytes":65536}
+```
+
+查询返回 columns、rows、total、generation、next_offset 和 row_bytes。行预算按每一行 JSON 数组的 UTF-8 长度相加，不包括列名、外层封装、行间分隔符和计算开销。limit 范围为 1 至 500，row_bytes 范围为 2 至 16777216。首行超出预算时报错。每页仍执行整个查询以获得 total。
+
+处理完一页后，保存 generation 与 next_offset。下次使用同一数据库、SQL、参数和稳定唯一的排序，将上页的 next_offset 作为 offset 并传回 generation。next_offset 为 null 表示完成。数据库版本变化会返回 40001，需重新读取。版本只校验数据库变更，不能校验调用者是否换了查询。此机制不保留活动事务，也不会重放写入。
+
+- C 调用 `scale_request(directory, request_json)`，结果仍由 `scale_free` 释放。C++17 可用 [Scale.hpp](native/include/Scale.hpp) 的 `scale::Database::request`，它负责参数编码与释放，返回包含 ok 字段的 JSON 文本。
+- Swift 调用 `try db.request("SELECT name FROM items WHERE id=?", params: [1])`。分批读取时保存下一页偏移和数据库版本，应用恢复后传给 offset 和 generation。
+- Python 使用 [scale.py](native/python/scale.py) 和标准库 ctypes。运行 `cargo rustc --locked --features embedded --lib --crate-type cdylib` 后可执行 `python native/python/test_scale.py`。pages 迭代器每次返回一页和可序列化的下一页位置。
+
+```python
+from scale import Database
+
+db = Database(library_path, database_path)
+sql = "SELECT id,name FROM items WHERE id>? ORDER BY id"
+for page, checkpoint in db.pages(sql, [0], limit=50):
+    print(page["rows"])
+    # 处理成功后保存 checkpoint。重新打开时传给 pages 的 checkpoint 参数。
+```
+
+## 嵌入式资源与环境检测
+
+运行 `datasystem_team --capabilities` 获取操作系统、Linux 发行版 ID、处理器、位宽、字节序、并行度和资源配置。附加一个已有目录后程序在其中创建临时子目录，测试文件同步、独占锁冲突、硬链接和替换，再清理子目录。调用者需检查 filesystem 内的 error 和各项结果。一次探测不能证明断电持久性或分布式锁语义。
+
+32 位、iOS 和 Android 默认启用 compact。其他环境可设置 `DATASYSTEM_PROFILE=compact`，显式设置 standard 恢复标准阈值。各算子的独立环境变量优先。
+
+| 默认阈值 | standard | compact |
+| --- | ---: | ---: |
+| 排序行数、活动组数、求解状态数（各自） | 100000 | 2048 |
+| 连接预算 | 64 MiB | 4 MiB |
+| 索引每批键数 | 262144 | 8192 |
+| 求解候选坐标数 | 500000 | 32768 |
+| 参数查询默认行数 | 500 | 64 |
+| 参数查询默认行数据预算 | 4 MiB | 256 KiB |
+
+这些阈值不能限制进程总内存，降低阈值可能增加临时文件写入。在浏览器中，切到后台时会记住所选库名，并在没有待处理请求和终端会话时释放 Worker。重新查询时从 IndexedDB 读取已提交数据。系统强制回收页面后，未提交事务和未保存的编辑内容可能丢失。
+
+## 跨架构数据文件测试
+
+[跨架构用例](scale/check-architectures.py) 在 Ubuntu x86-64 上按顺序运行原生和 QEMU 用户态程序，共用临时数据库。顺序为 x86-64、LoongArch64、ARMv7、PowerPC64、RISC-V 64、ARM64，再回到 x86-64。用例覆盖小端、PowerPC64 大端、32 位 ARM、中文路径、64 位整数、索引查询、事务回滚和恢复。各进程依次退出后再交接文件。可通过 QEMU_DIR 指定模拟器目录，构建参数见兼容性工作流的 interchange 任务。
+
+龙架构验证使用模拟 CPU 和 Ubuntu 文件系统。统信 UOS、银河麒麟、openEuler 等发行版需要分别验证部署环境，尤其是目标目录的写入、锁和替换能力。

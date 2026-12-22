@@ -60,7 +60,7 @@ pub struct Store {
     writes: std::cell::RefCell<HashSet<String>>,
     catalog_read: std::cell::Cell<bool>,
     root: PathBuf,
-    _source: PathBuf,
+    pub(crate) _source: PathBuf,
     _snapshot: Option<tempfile::TempDir>,
     _lock: File,
 }

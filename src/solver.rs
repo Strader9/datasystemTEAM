@@ -32,10 +32,10 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            states: 100_000,
+            states: crate::platform::default_limit(100_000, 2048),
             steps: 10_000_000,
             disk: 1 << 30,
-            domain_cells: 500_000,
+            domain_cells: crate::platform::default_limit(500_000, 32768),
         }
     }
 }

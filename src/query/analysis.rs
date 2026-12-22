@@ -67,8 +67,13 @@ impl Source {
             combined.as_ref(),
             self.indexed,
         )?;
-        let budget = std::env::var("DATASYSTEM_JOIN_BUDGET_BYTES")
-            .map_or(Ok(64 * 1024 * 1024), |v| v.parse::<usize>())?;
+        let budget = std::env::var("DATASYSTEM_JOIN_BUDGET_BYTES").map_or(
+            Ok(crate::platform::default_limit(
+                64 * 1024 * 1024,
+                4 * 1024 * 1024,
+            )),
+            |v| v.parse::<usize>(),
+        )?;
         if budget == 0 {
             return Err("join budget must be positive".into());
         }

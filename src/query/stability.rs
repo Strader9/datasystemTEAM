@@ -84,10 +84,14 @@ pub(super) fn analyze(
     if fields[amount].kind != Kind::Int {
         return Err("ranking analysis requires an integer amount".into());
     }
-    let group_limit =
-        std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE").map_or(Ok(100_000), |n| n.parse::<usize>())?;
-    let max_rows =
-        std::env::var("DATASYSTEM_SORT_MAX_ROWS").map_or(Ok(100_000), |s| s.parse::<usize>())?;
+    let group_limit = std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE")
+        .map_or(Ok(crate::platform::default_limit(100_000, 2048)), |n| {
+            n.parse::<usize>()
+        })?;
+    let max_rows = std::env::var("DATASYSTEM_SORT_MAX_ROWS")
+        .map_or(Ok(crate::platform::default_limit(100_000, 2048)), |s| {
+            s.parse::<usize>()
+        })?;
     if group_limit == 0 || max_rows == 0 {
         return Err("group and sort limits must be positive".into());
     }

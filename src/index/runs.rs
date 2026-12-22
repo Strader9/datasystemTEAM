@@ -16,7 +16,9 @@ pub struct Builder {
 impl Builder {
     pub fn new() -> Result<Self> {
         let limit = std::env::var("DATASYSTEM_INDEX_RUN_KEYS")
-            .map_or(Ok(262144), |s| s.parse::<usize>())?;
+            .map_or(Ok(crate::platform::default_limit(262144, 8192)), |s| {
+                s.parse::<usize>()
+            })?;
         if limit == 0 {
             return Err("DATASYSTEM_INDEX_RUN_KEYS must be positive".into());
         }

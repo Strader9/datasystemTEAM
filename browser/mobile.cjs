@@ -34,6 +34,15 @@ async function main(){
    }
    await check()
    await query("CREATE TABLE t(id INT PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'触控');",'#script')
+   // Trigger the visibility lifecycle deterministically without OS suspension.
+   await page.evaluate(()=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value:true})
+    document.dispatchEvent(new Event('visibilitychange'))
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+   })
+   await query('SELECT v FROM t WHERE id=1;','#run')
+   assert.match(await page.locator('#results').innerText(),/触控/)
    if(engine==='chromium'){
     await page.waitForFunction(()=>navigator.serviceWorker.controller!==null)
     await page.context().setOffline(true)

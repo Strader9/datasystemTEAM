@@ -1026,8 +1026,10 @@ pub fn execute(
     } else {
         Vec::new()
     };
-    let max_sort_rows =
-        std::env::var("DATASYSTEM_SORT_MAX_ROWS").map_or(Ok(100_000), |n| n.parse::<usize>())?;
+    let max_sort_rows = std::env::var("DATASYSTEM_SORT_MAX_ROWS")
+        .map_or(Ok(crate::platform::default_limit(100_000, 2048)), |n| {
+            n.parse::<usize>()
+        })?;
     if max_sort_rows == 0 {
         return Err("sort row limit must be positive".into());
     }
@@ -1092,13 +1094,20 @@ pub fn execute(
             }
         }
     }
-    let budget = std::env::var("DATASYSTEM_JOIN_BUDGET_BYTES")
-        .map_or(Ok(64 * 1024 * 1024), |value| value.parse::<usize>())?;
+    let budget = std::env::var("DATASYSTEM_JOIN_BUDGET_BYTES").map_or(
+        Ok(crate::platform::default_limit(
+            64 * 1024 * 1024,
+            4 * 1024 * 1024,
+        )),
+        |value| value.parse::<usize>(),
+    )?;
     if budget == 0 {
         return Err("join budget must be positive".into());
     }
     let group_limit = std::env::var("DATASYSTEM_GROUP_MAX_ACTIVE")
-        .map_or(Ok(100_000), |value| value.parse::<usize>())?;
+        .map_or(Ok(crate::platform::default_limit(100_000, 2048)), |value| {
+            value.parse::<usize>()
+        })?;
     if group_limit == 0 {
         return Err("active group limit must be positive".into());
     }

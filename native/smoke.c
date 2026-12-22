@@ -23,5 +23,9 @@ int main(int argc, char **argv) {
     ok = page && strstr(page, "[[2,\"梨\"]]") && strstr(page, "\"total\":2");
     if (page) puts(page);
     scale_free(page);
+    if (!ok) return 1;
+    char *bound = scale_request(argv[1], "{\"sql\":\"SELECT name FROM items WHERE id=?\",\"params\":[2]}");
+    ok = bound && strstr(bound, "[[\"梨\"]]");
+    scale_free(bound);
     return !ok;
 }

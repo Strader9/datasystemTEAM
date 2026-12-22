@@ -3,7 +3,9 @@ mod discover;
 mod file_import;
 mod index;
 mod join;
+mod platform;
 mod query;
+mod request;
 mod solver;
 mod storage;
 mod topn;
@@ -32,6 +34,24 @@ enum OutputFormat {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--request").is_some() {
+        let dir = args.next().ok_or("expected --request DIRECTORY")?;
+        if args.next().is_some() {
+            return Err("expected --request DIRECTORY".into());
+        }
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        println!("{}", request::run(Path::new(&dir), &text)?);
+        return Ok(());
+    }
+    if args.next_if(|s| s == "--capabilities").is_some() {
+        let dir = args.next();
+        if args.next().is_some() {
+            return Err("expected --capabilities [existing-directory]".into());
+        }
+        println!("{}", platform::capabilities(dir.as_ref().map(Path::new)));
+        return Ok(());
+    }
     #[cfg(not(target_os = "wasi"))]
     if args.next_if(|s| s == "--solve-stream").is_some() {
         let a = args.collect::<Vec<_>>();

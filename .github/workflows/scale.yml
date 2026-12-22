@@ -17,15 +17,19 @@ jobs:
           node-version: 24
       - run: rustup update stable && rustup default stable
       - run: cargo test --locked
-      - run: cargo test --locked --lib --features embedded embedded_tests
+      - run: cargo test --locked --lib --features embedded
+      - run: cargo rustc --locked --features embedded --lib --crate-type cdylib
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python native/python/test_scale.py
       - run: cargo build --locked --release
       - run: node --test gui/platform.test.mjs gui/simulation.test.mjs gui/terminal.test.mjs
       - run: node scale/check-stream.mjs 65536
       - if: runner.os == 'Linux'
         run: |
           cargo rustc --locked --release --features embedded --lib --crate-type staticlib
-          cc -I native/include native/smoke.c target/release/libdatasystem_team.a -ldl -lpthread -lm -o target/smoke
-          target/smoke "$(mktemp -d)/scale"
+          python3 native/check-linux.py target/release/libdatasystem_team.a
   mobile:
     runs-on: macos-latest
     steps:
@@ -49,7 +53,7 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup target add wasm32-wasip1
       - run: cargo build --release --locked --target wasm32-wasip1
       - run: node browser/build.mjs
-      - run: node --test browser/engine.test.mjs
+      - run: node --test browser/engine.test.mjs browser/background.test.mjs
       - run: npm install --no-save --no-package-lock playwright
       - run: npx playwright install --with-deps webkit chromium firefox
       - run: node browser/mobile.cjs webkit
@@ -65,3 +69,18 @@ jobs:
             rustup target add "$triple"
             cargo check --locked --target "$triple"
           done
+  interchange:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - name: Build static test executables
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl loongarch64-unknown-linux-musl powerpc64-unknown-linux-musl; do
+            rustup target add "$triple"
+            RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes" cargo build --locked --target "$triple"
+          done
+      - run: python3 scale/check-architectures.py

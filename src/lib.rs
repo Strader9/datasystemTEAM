@@ -105,6 +105,18 @@ fn batch(directory: &Path, sql: &str) -> Result<Json> {
     Ok(json!({"statuses":statuses}))
 }
 
+/// Bind one SQL statement using a JSON request.
+///
+/// # Safety
+/// Same arguments and ownership as scale_sql, with JSON instead of SQL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scale_request(
+    directory: *const c_char,
+    request: *const c_char,
+) -> *mut c_char {
+    unsafe { respond(directory, request, request::run) }
+}
+
 /// Execute DML as one transaction. No nested transaction commands.
 ///
 /// # Safety
