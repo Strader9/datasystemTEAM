@@ -1,5 +1,16 @@
 name: Scale compatibility
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      apple_runner:
+        description: Native macOS and iOS simulator host
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
 permissions:
   contents: read
 
@@ -8,7 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ inputs.apple_runner || 'macos-15-intel' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +76,8 @@ jobs:
           cargo rustc --locked --release --features embedded --lib --crate-type staticlib
           python3 native/check-linux.py target/release/libdatasystem_team.a
   mobile:
-    runs-on: macos-latest
+    name: iOS simulator
+    runs-on: ${{ inputs.apple_runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable
@@ -74,8 +89,25 @@ jobs:
           xcrun --sdk iphoneos swiftc -typecheck -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios15.0 -I native/include native/apple/ScaleDatabase.swift
       - run: sh native/apple/test-simulator.sh
         timeout-minutes: 15
-      - run: rustup target add aarch64-linux-android
-      - run: cargo check --locked --lib --features embedded --target aarch64-linux-android
+  embedded:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [android, apple]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - if: matrix.platform == 'android'
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check --locked --lib --features embedded --target aarch64-linux-android
+      - if: matrix.platform == 'apple'
+        run: |
+          for triple in aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            rustup target add "$triple"
+            cargo check --locked --lib --features embedded --target "$triple"
+          done
   web:
     runs-on: ubuntu-latest
     steps:
