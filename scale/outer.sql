@@ -1,0 +1,6 @@
+CREATE TABLE departments(id INT PRIMARY KEY,team TEXT);
+CREATE TABLE awards(id INT PRIMARY KEY,dept INT,v INT,lo INT,hi INT);
+CREATE TABLE holds(id INT PRIMARY KEY,mark INT);
+INSERT INTO departments VALUES(1,'A'),(2,'B'),(3,'C');
+INSERT INTO awards VALUES(10,1,5,0,9),(11,2,6,6,6),(12,9,3,3,3);
+INSERT INTO holds VALUES(1,5),(2,8);

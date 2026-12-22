@@ -1,86 +1,13 @@
 use super::*;
 type Choices = BTreeMap<i64, Vec<usize>>;
 
-fn local(s: &Scalar, end: usize) -> bool {
+mod chain;
+mod optimize;
+fn local(s: &Scalar, cols: &std::ops::Range<usize>) -> bool {
     match s {
-        Scalar::Column(i) => *i < end,
+        Scalar::Column(i) => cols.contains(i),
         Scalar::Literal(_) => true,
-        Scalar::Arithmetic(a, _, b) => local(a, end) && local(b, end),
-    }
-}
-
-// An equality under AND is mandatory even when the physical join uses
-// a different column. Never infer a key from just one branch of OR.
-fn amount_key(p: &Predicate, amount: usize, range: &std::ops::Range<usize>) -> Option<usize> {
-    match p {
-        Predicate::And(a, b) => {
-            amount_key(a, amount, range).or_else(|| amount_key(b, amount, range))
-        }
-        Predicate::Compare(Scalar::Column(a), BinaryOperator::Eq, Scalar::Column(b))
-            if *a == amount && range.contains(b) =>
-        {
-            Some(*b)
-        }
-        Predicate::Compare(Scalar::Column(a), BinaryOperator::Eq, Scalar::Column(b))
-            if *b == amount && range.contains(a) =>
-        {
-            Some(*a)
-        }
-        _ => None,
-    }
-}
-struct Stage {
-    key: usize,
-    equality: bool,
-    test: Predicate,
-    buckets: BTreeMap<Value, Vec<Row>>,
-}
-struct Chain<'a> {
-    stages: Vec<Stage>,
-    ids: BTreeMap<Value, usize>,
-    group: usize,
-    filter: Option<&'a Predicate>,
-}
-impl Chain<'_> {
-    fn collect(
-        &self,
-        depth: usize,
-        row: &mut Row,
-        groups: &mut BTreeSet<usize>,
-        work: &mut usize,
-    ) -> Result<()> {
-        let Some(stage) = self.stages.get(depth) else {
-            if self.filter.map_or(Ok(true), |p| p.matches(row))? {
-                groups.insert(self.ids[&row[self.group]]);
-            }
-            return Ok(());
-        };
-        let key = row[stage.key].clone();
-        let len = row.len();
-        let mut apply = |r: &Row| -> Result<()> {
-            *work += 1;
-            if *work > 2_000_000 {
-                return Err("rejoin candidate budget exceeded".into());
-            }
-            row.extend_from_slice(r);
-            if stage.test.matches(row)? {
-                self.collect(depth + 1, row, groups, work)?;
-            }
-            row.truncate(len);
-            Ok(())
-        };
-        if stage.equality {
-            if let Some(bucket) = stage.buckets.get(&key) {
-                for r in bucket {
-                    apply(r)?
-                }
-            }
-        } else {
-            for r in stage.buckets.values().flatten() {
-                apply(r)?
-            }
-        }
-        Ok(())
+        Scalar::Arithmetic(a, _, b) => local(a, cols) && local(b, cols),
     }
 }
 impl Linked {
@@ -92,70 +19,56 @@ impl Linked {
         filter: Option<&Predicate>,
         sink: Option<&mut OutputSink<'_>>,
     ) -> Result<Stats> {
-        let (left, end) = &source.inputs[0];
+        let owner = source
+            .inputs
+            .partition_point(|(_, end)| *end <= self.amount);
+        let (left, end) = &source.inputs[owner];
+        let start = if owner == 0 {
+            0
+        } else {
+            source.inputs[owner - 1].1
+        };
+        let cols = start..*end;
         let mut names = HashSet::new();
-        if source.edges.is_empty()
-            || source.edges.iter().any(|e| e.keep_left || e.keep_right)
+        if source.join_tests.is_empty()
             || source.inputs.iter().any(|(t, _)| !names.insert(t))
-            || self.amount >= *end
-            || self.group < *end
+            || cols.contains(&self.group)
         {
-            return Err("rejoin requires distinct inner tables, editable first table and group on a later table".into());
+            return Err("rejoin requires distinct tables and a separate group table".into());
         }
         let Bounds::Interval(lo, hi) = &self.bounds else {
             unreachable!()
         };
-        if !local(lo, *end) || !local(hi, *end) {
-            return Err("use bounds from the editable left table".into());
+        if !local(lo, &cols) || !local(hi, &cols) {
+            return Err("use bounds from the editable table".into());
         }
-        let primary = store
+        let mut primary = store
             .primary_columns(left)?
             .ok_or("editable table requires primary key")?;
+        for i in &mut primary {
+            *i += start
+        }
         if primary.contains(&self.amount) {
             return Err("cannot adjust a primary key".into());
         }
         store.require_table_validation();
-        let mut ids = BTreeMap::new();
-        let mut scans = Vec::new();
-        let mut stages = Vec::new();
-        for (i, edge) in source.edges.iter().enumerate() {
-            let start = source.inputs[i].1;
-            let (table, stop) = &source.inputs[i + 1];
-            let dynamic = filter.and_then(|p| amount_key(p, self.amount, &(start..*stop)));
-            let mut buckets = BTreeMap::<Value, Vec<Row>>::new();
-            let scan = store.visit(table, IndexRanges::new(), None, &mut |row| {
-                if (start..*stop).contains(&self.group) {
-                    let next = ids.len();
-                    ids.entry(row[self.group - start].clone()).or_insert(next);
-                }
-                buckets
-                    .entry(row[dynamic.unwrap_or(edge.right) - start].clone())
-                    .or_default()
-                    .push(row);
-                Ok(())
-            })?;
-            scans.push(Stats::scan(table, &scan));
-            stages.push(Stage {
-                key: if dynamic.is_some() {
-                    self.amount
-                } else {
-                    edge.left
-                },
-                equality: dynamic.is_some() || edge.op == BinaryOperator::Eq,
-                test: Predicate::Compare(
-                    Scalar::Column(edge.left),
-                    edge.op.clone(),
-                    Scalar::Column(edge.right),
-                ),
-                buckets,
-            });
-        }
-        let chain = Chain {
-            stages,
-            ids,
-            group: self.group,
+        let mut scans = vec![];
+        let mut work = 0;
+        let chain = chain::Chain::build(
+            &source,
+            store,
+            owner,
+            self.amount,
+            self.group,
             filter,
-        };
+            &mut scans,
+            &mut work,
+        )?;
+        let stable = !filter.is_some_and(|p| chain::depends(p, self.amount))
+            && !source
+                .join_tests
+                .iter()
+                .any(|(p, _, _)| chain::depends(p, self.amount));
         let ids = &chain.ids;
         if self.rank.is_some_and(|k| k == 0 || k > ids.len()) {
             return Err("rank outside group count".into());
@@ -163,27 +76,28 @@ impl Linked {
         let lookup = |k: &Value| ids.get(k).copied().ok_or("unknown rejoin group");
         let leader = self.leader.as_ref().map(lookup).transpose()?;
         let mut totals = vec![0i128; ids.len()];
-        let sparse = chain
-            .stages
-            .iter()
-            .filter(|s| s.equality && s.key == self.amount)
-            .min_by_key(|s| s.buckets.len());
+        let sparse = chain.sparse(self.amount);
         let mut items = vec![];
         let mut options = vec![];
-        let mut work = 0usize;
+
         let mut seen = 0;
-        let left_scan = store.visit(left, IndexRanges::new(), None, &mut |mut row| {
+        let left_scan = store.visit(left, IndexRanges::new(), None, &mut |record| {
+            let mut row = vec![Value::Null; fields.len()];
+            row[cols.clone()].clone_from_slice(&record);
             let old = integer(&row[self.amount])?;
             let (mut lo, hi) = self.bounds.limits(&row, old)?;
             if leader.is_some() && self.rank.is_none() {
                 lo = old
             }
             let mut values = BTreeSet::from([old]);
-            if let Some(stage) = sparse {
+            if stable { /* Only evaluate the original membership. */
+            } else if let Some(stage) = sparse {
                 // All nonmatching integers have an empty footprint. Only the
                 // closest on either side can minimize movement.
-                for (key, _) in stage.buckets.range(Int(lo)..=Int(hi)) {
-                    values.insert(integer(key)?);
+                for (key, _) in stage.range(Int(lo)..=Int(hi)) {
+                    if let Int(v) = key {
+                        values.insert(*v);
+                    }
                 }
                 for step in [-1, 1] {
                     let mut v = old;
@@ -249,7 +163,35 @@ impl Linked {
             }
         }
         scans.insert(0, Stats::scan(left, &left_scan));
-        let path = solve(&items, &options, &need, leader, self.rank)?;
+        let path = if stable {
+            let path = if let (Some(main), Some(k)) = (leader, self.rank) {
+                optimize::fixed_rank(&items, &mut options, &need, main, k)?
+            } else if let Some(main) = leader {
+                search(
+                    &items,
+                    need.clone(),
+                    leader,
+                    i128::from(i64::MAX) - totals[main],
+                )?
+            } else {
+                let gates: Vec<_> = items
+                    .iter()
+                    .map(|r| vec![i64::MIN; r.groups.len()])
+                    .collect();
+                components(&items, &gates, &need)?
+            };
+            for &(id, d) in &path.edits {
+                options[id].insert(
+                    (i128::from(items[id].old) + d) as i64,
+                    items[id].groups.clone(),
+                );
+            }
+            path
+        } else if leader.is_none() {
+            optimize::targets(&items, &options, &need)?
+        } else {
+            solve(&items, &options, &need, leader, self.rank)?
+        };
         let mut after = totals.clone();
         let mut entered = vec![0i64; ids.len()];
         let mut exited = entered.clone();

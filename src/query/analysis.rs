@@ -2,6 +2,7 @@ use super::*;
 
 /// Logical input order is independent of the physical join order.
 pub(super) struct Source {
+    pub join_tests: Vec<(Predicate, bool, bool)>,
     pub inputs: Vec<(String, usize)>,
     pub edges: Vec<join_order::Step>,
     pub indexed: bool,

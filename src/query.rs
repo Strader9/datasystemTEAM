@@ -2,6 +2,7 @@ mod analysis;
 pub(crate) mod assertion;
 mod join_order;
 mod linked;
+mod predicate_join;
 mod scenario;
 mod solve;
 mod stability;
@@ -791,6 +792,25 @@ pub fn execute(
             _ => None,
         }
     }
+    let dynamic_join =
+        if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice() {
+            matches!(
+                f.name.to_string().to_ascii_uppercase().as_str(),
+                "TRACE_REJOIN"
+                    | "TRACE_REJOIN_LEAD"
+                    | "TRACE_REJOIN_RANK"
+                    | "SOLVE_REJOIN_RANK"
+                    | "PROJECT_REJOIN_RANK"
+                    | "SOLVE_REJOIN"
+                    | "PROJECT_REJOIN"
+                    | "SOLVE_REJOIN_LEAD"
+                    | "PROJECT_REJOIN_LEAD"
+            )
+        } else {
+            false
+        };
+    let mut generic = false;
+    let mut join_tests = vec![];
     let mut residuals = vec![];
     let mut edges = Vec::new();
     for join in &source.joins {
@@ -807,8 +827,15 @@ pub fn execute(
         let boundary = fields.len();
         let right_table = bind_table(store, &join.relation, &mut fields)?;
         let predicate = Predicate::bind(on, &fields)?;
-        let (left, operator, right) =
-            anchor(&predicate, boundary).ok_or("JOIN expects one column from each side")?;
+        join_tests.push((predicate.clone(), keep_left, keep_right));
+        inputs.push((right_table, fields.len()));
+        if dynamic_join {
+            continue;
+        }
+        let Some((left, operator, right)) = anchor(&predicate, boundary) else {
+            generic = true;
+            continue;
+        };
         if matches!(predicate, Predicate::And(..)) {
             residuals.push(predicate)
         }
@@ -829,7 +856,7 @@ pub fn execute(
         if fields[left].kind != fields[right].kind {
             return Err("JOIN columns must have the same type".into());
         }
-        inputs.push((right_table.clone(), fields.len()));
+
         edges.push(join_order::Step {
             left,
             right,
@@ -844,7 +871,10 @@ pub fn execute(
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
     if !residuals.is_empty() && edges.iter().any(|e| e.keep_left || e.keep_right) {
-        return Err("compound ON requires inner joins".into());
+        generic = true;
+    }
+    if generic {
+        residuals.clear()
     }
     for p in residuals {
         filter = Some(match filter {
@@ -853,44 +883,40 @@ pub fn execute(
         })
     }
     if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
-        && matches!(
-            f.name.to_string().to_ascii_uppercase().as_str(),
-            "STABILITY"
-                | "STABILITY_PATH"
-                | "RANK_TARGETS"
-                | "WHAT_IF"
-                | "WHAT_IF_EACH"
-                | "WHAT_IF_NET"
-                | "WHAT_IF_EACH_NET"
-                | "TRACE_SUM"
-                | "SOLVE_SUM"
-                | "SOLVE_LEAD"
-                | "SUM_BOUNDS"
-                | "TRACE_SUM_ONCE"
-                | "SOLVE_SUM_ONCE"
-                | "SUM_BOUNDS_ONCE"
-                | "SOLVE_THRESHOLDS"
-                | "PROJECT_THRESHOLDS"
-                | "TRACE_REJOIN"
-                | "TRACE_REJOIN_LEAD"
-                | "TRACE_REJOIN_RANK"
-                | "SOLVE_REJOIN_RANK"
-                | "PROJECT_REJOIN_RANK"
-                | "SOLVE_REJOIN"
-                | "PROJECT_REJOIN"
-                | "SOLVE_REJOIN_LEAD"
-                | "PROJECT_REJOIN_LEAD"
-                | "SOLVE_GROUPS"
-                | "PROJECT_GROUPS"
-                | "SOLVE_LEAD_ONCE"
-                | "PROJECT_LEAD_ONCE"
-        )
+        && (dynamic_join
+            || matches!(
+                f.name.to_string().to_ascii_uppercase().as_str(),
+                "STABILITY"
+                    | "STABILITY_PATH"
+                    | "RANK_TARGETS"
+                    | "WHAT_IF"
+                    | "WHAT_IF_EACH"
+                    | "WHAT_IF_NET"
+                    | "WHAT_IF_EACH_NET"
+                    | "TRACE_SUM"
+                    | "SOLVE_SUM"
+                    | "SOLVE_LEAD"
+                    | "SUM_BOUNDS"
+                    | "TRACE_SUM_ONCE"
+                    | "SOLVE_SUM_ONCE"
+                    | "SUM_BOUNDS_ONCE"
+                    | "SOLVE_THRESHOLDS"
+                    | "PROJECT_THRESHOLDS"
+                    | "SOLVE_GROUPS"
+                    | "PROJECT_GROUPS"
+                    | "SOLVE_LEAD_ONCE"
+                    | "PROJECT_LEAD_ONCE"
+            ))
     {
+        if generic {
+            return Err("use REJOIN analysis for general join predicates".into());
+        }
         return stability::analyze(
             store,
             query,
             &fields,
             analysis::Source {
+                join_tests,
                 inputs,
                 edges,
                 indexed: use_indexes,
@@ -900,7 +926,12 @@ pub fn execute(
         );
     }
 
-    let mut plan = if edges.is_empty() {
+    let mut plan = if generic {
+        Plan::Predicates {
+            inputs,
+            tests: join_tests,
+        }
+    } else if edges.is_empty() {
         Plan::Scan {
             table,
             ranges: BTreeMap::new(),
@@ -1392,6 +1423,10 @@ impl ResultStream<'_, '_, '_> {
 }
 
 enum Plan {
+    Predicates {
+        inputs: Vec<(String, usize)>,
+        tests: Vec<(Predicate, bool, bool)>,
+    },
     Input {
         table: String,
         ranges: IndexRanges,
@@ -1427,6 +1462,9 @@ impl Plan {
                 right_ranges,
                 op,
             } => (left, right, keys, outer, right_ranges, op),
+            Self::Predicates { inputs, tests } => {
+                return predicate_join::run(store, inputs, tests, emit);
+            }
             Self::Input { table, ranges } => return join_order::scan(store, &table, ranges, emit),
             Self::Scan {
                 table,

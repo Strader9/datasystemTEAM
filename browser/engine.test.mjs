@@ -239,3 +239,16 @@ test('compound joins preserve exact rank and trace in simulation', async () => {
   assert.ok(r.lines.includes('1\tA\tSTAY\t4\t7\t3\t1'))
   assert.equal(r.files,undefined)
 })
+
+test('outer joins preserve missing matches and trace middle-table edits', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('outer'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('outer-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('A\t0\t6\t6\t1\t1\t0\t2\t1'))
+  assert.ok(r.lines.includes('1\tA\tENTER\t0\t7\t7\t10'))
+  assert.equal(r.lines.filter(x=>x==='ASSERT OK').length,3)
+  assert.equal(r.files,undefined)
+})

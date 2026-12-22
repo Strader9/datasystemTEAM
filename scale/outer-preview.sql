@@ -1,0 +1,10 @@
+SAVEPOINT before_award;
+SELECT SOLVE_REJOIN_RANK(d.team,a.v,'A',1,a.lo,a.hi) FROM departments d FULL JOIN awards a ON d.id=a.dept LEFT JOIN holds h ON a.v=h.mark OR (a.v=4 AND h.mark=8) WHERE h.id IS NULL;
+SELECT PROJECT_REJOIN_RANK(d.team,a.v,'A',1,a.lo,a.hi) FROM departments d FULL JOIN awards a ON d.id=a.dept LEFT JOIN holds h ON a.v=h.mark OR (a.v=4 AND h.mark=8) WHERE h.id IS NULL;
+SELECT TRACE_REJOIN_LEAD(d.team,a.v,'A',a.lo,a.hi) FROM departments d FULL JOIN awards a ON d.id=a.dept LEFT JOIN holds h ON a.v=h.mark OR (a.v=4 AND h.mark=8) WHERE h.id IS NULL;
+SELECT PROJECT_REJOIN(d.team,a.v,a.lo,a.hi,'A',7) FROM departments d FULL JOIN awards a ON d.id=a.dept LEFT JOIN holds h ON a.v=h.mark OR (a.v=4 AND h.mark=8) WHERE h.id IS NULL;
+UPDATE awards SET v=7 WHERE id=10 AND v=5;
+ASSERT (SELECT SUM(a.v) FROM departments d FULL JOIN awards a ON d.id=a.dept LEFT JOIN holds h ON a.v=h.mark OR (a.v=4 AND h.mark=8) WHERE h.id IS NULL AND d.team='A')=7;
+ASSERT (SELECT COUNT(*) FROM awards a LEFT JOIN holds h ON a.v=h.mark WHERE h.id IS NULL)=3;
+ROLLBACK TO before_award;
+ASSERT (SELECT v FROM awards WHERE id=10)=5;
