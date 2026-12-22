@@ -12,14 +12,14 @@ const node = (tag, text, className) => {
 const views = { query: '查询工作台', files: '本地文件', results: '查询结果', plans: '执行计划', terminal: 'SQL 终端', discover: '条件发现' }
 let lastPlans
 function show(view) {
-  if (!Object.hasOwn(views, view)) return
+  if (!Object.prototype.hasOwnProperty.call(views, view)) return
   for (const name of Object.keys(views)) $(name).hidden = name !== view
   for (const item of document.querySelectorAll('nav [data-view]')) {
     if (item.dataset.view === view) item.setAttribute('aria-current', 'page')
     else item.removeAttribute('aria-current')
   }
   $('viewTitle').textContent = views[view]
-  if (motion) $(view).animate(
+  if (motion && $(view).animate) $(view).animate(
     [{ opacity: .35, transform: 'translateY(12px)' }, { opacity: 1, transform: 'translateY(0)' }],
     { duration: 280, easing: 'cubic-bezier(.22,1,.36,1)' }
   )
@@ -306,7 +306,7 @@ openQuery.onclick = () => {
 function drawTargets() {
   const ids = selection().ids.filter(id => /^-?\d{1,19}$/.test(id)).slice(0, 256).map(BigInt)
   const sorted = [...new Set(ids)].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
-  const min = sorted[0], max = sorted.at(-1)
+  const min = sorted[0], max = sorted[sorted.length-1]
   $('target-count').textContent = sorted.length + ' 个目标'
   $('target-min').textContent = min?.toString() ?? '—'
   $('target-max').textContent = max?.toString() ?? '—'

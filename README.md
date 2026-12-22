@@ -1,5 +1,7 @@
 # DataSystem TEAM
 
+[Scale 跨平台运行与集成说明](PLATFORMS.md) 涵盖 Windows、Linux、macOS、iOS、Android、浏览器和无桌面环境。
+
 | 版本 | 使用场景 | 启动方式 |
 |---|---|---|
 | [Lite 考核版](lite/README.md) | 独立 Rust 工程，3 个内核源文件，演示磁盘页、页剪枝、哈希连接和聚合 | 进入 lite，构建后运行 `demo.cmd` 或 `start.cmd` |

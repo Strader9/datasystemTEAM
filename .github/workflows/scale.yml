@@ -1,0 +1,67 @@
+name: Scale compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      - run: cargo test --locked --lib --features embedded embedded_tests
+      - run: cargo build --locked --release
+      - run: node --test gui/platform.test.mjs gui/simulation.test.mjs gui/terminal.test.mjs
+      - run: node scale/check-stream.mjs 65536
+      - if: runner.os == 'Linux'
+        run: |
+          cargo rustc --locked --release --features embedded --lib --crate-type staticlib
+          cc -I native/include native/smoke.c target/release/libdatasystem_team.a -ldl -lpthread -lm -o target/smoke
+          target/smoke "$(mktemp -d)/scale"
+  mobile:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          for triple in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo check --locked --lib --features embedded --target "$triple"
+          done
+          xcrun --sdk iphoneos swiftc -typecheck -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios15.0 -I native/include native/apple/ScaleDatabase.swift
+      - run: rustup target add aarch64-linux-android
+      - run: cargo check --locked --lib --features embedded --target aarch64-linux-android
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup update stable && rustup default stable && rustup target add wasm32-wasip1
+      - run: cargo build --release --locked --target wasm32-wasip1
+      - run: node browser/build.mjs
+      - run: node --test browser/engine.test.mjs
+      - run: npm install --no-save --no-package-lock playwright
+      - run: npx playwright install --with-deps webkit chromium firefox
+      - run: node browser/mobile.cjs webkit
+      - run: node browser/mobile.cjs chromium
+      - run: node browser/mobile.cjs firefox
+  targets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: |
+          for triple in aarch64-unknown-linux-musl aarch64-pc-windows-msvc i686-pc-windows-msvc armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu x86_64-unknown-freebsd s390x-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            rustup target add "$triple"
+            cargo check --locked --target "$triple"
+          done

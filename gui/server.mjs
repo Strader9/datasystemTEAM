@@ -1,3 +1,5 @@
+import {enginePath,browserCommand} from './platform.mjs'
+import {access,constants} from 'node:fs/promises'
 import { terminal } from './terminal.mjs'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
@@ -8,9 +10,11 @@ import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const exe = join(root, 'target/release/datasystem_team.exe')
+const exe=enginePath(root)
+try {await access(exe,constants.X_OK)}
+catch {throw Error('无法执行 '+exe+'，请构建 release 版本或设置 DATASYSTEM_ENGINE。')}
 const example = 'SELECT id FROM samples WHERE id IN (3, 5001, 9000);'
-const directory = join(root, 'data')
+const directory = process.env.DATASYSTEM_DATA ? resolve(process.env.DATASYSTEM_DATA) : join(root, 'data')
 
 function execute(sql, compare = false, db = directory, mode = '--workbench-json') {
   return runEngine(sql, [mode, ...(compare ? ['--compare'] : []), db], mode === '--workbench-json')
@@ -147,6 +151,7 @@ server.listen(Number(process.env.DATASYSTEM_GUI_PORT || 0), '127.0.0.1', () => {
   const url = 'http://127.0.0.1:' + server.address().port
   console.log(url)
   if (!process.argv.includes('--no-open')) {
-    spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { windowsHide: true }).on('error', console.error)
+    const [command,...args]=browserCommand(url)
+    if(command) spawn(command,args,{windowsHide:true,stdio:'ignore'}).on('error',()=>console.warn('请在浏览器中打开 '+url))
   }
 })

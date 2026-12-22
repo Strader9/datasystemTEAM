@@ -1,0 +1,4 @@
+module ScaleCore {
+  header "Scale.h"
+  export *
+}

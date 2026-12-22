@@ -1,14 +1,29 @@
 import {reconcile} from './commit.js'
 import {runtime} from './engine.js'
 const module = fetch(new URL('./engine.wasm',import.meta.url)).then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.compile(bytes))
-const database = new Promise((resolve,reject)=>{
+function sessionId(){
+  if(crypto.randomUUID) return crypto.randomUUID()
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')
+}
+let connection
+function database(){
+  if(connection) return connection
+  connection=new Promise((resolve,reject)=>{
+  if(!self.indexedDB) return reject(Error('当前环境无法使用 IndexedDB，请允许网站存储。'))
   const open = indexedDB.open('datasystem-workbench',1)
   open.onupgradeneeded = () => open.result.createObjectStore('databases')
-  open.onsuccess = () => resolve(open.result)
+  open.onsuccess = () => {
+    const db=open.result
+    db.onclose=()=>{connection=undefined}
+    db.onversionchange=()=>{db.close();connection=undefined}
+    resolve(db)
+  }
   open.onerror = () => reject(open.error)
-})
+  }).catch(error=>{connection=undefined;throw error})
+  return connection
+}
 async function load(name) {
-  const db = await database
+  const db = await database()
   return new Promise((resolve,reject)=>{
     const req = db.transaction('databases').objectStore('databases').get(name)
     req.onsuccess = () => resolve(req.result ?? {version:0,files:[]})
@@ -17,7 +32,7 @@ async function load(name) {
 }
 async function save(name, snapshot, files, access) {
   if (!files) return
-  const db = await database
+  const db = await database()
   const saved = await new Promise((resolve,reject)=>{
     const tx = db.transaction('databases','readwrite')
     const store = tx.objectStore('databases')
@@ -44,7 +59,7 @@ let terminal
 async function dispatch(url, body) {
   const {pathname,searchParams:p} = new URL(url,'https://local.invalid')
   const q = pathname==='/file'?{}:JSON.parse(body)
-  const name = pathname==='/demo'?'示例-'+crypto.randomUUID().slice(0,8):(p.get('database')??q.database)?.trim() || '默认数据库'
+  const name = pathname==='/demo'?'示例-'+sessionId().slice(0,8):(p.get('database')??q.database)?.trim() || '默认数据库'
   const snapshot = await load(name)
   const wasm = await module
   async function run(args,input='',upload) {
@@ -56,7 +71,7 @@ async function dispatch(url, body) {
   if (pathname==='/terminal') {
     if (q.session && terminal?.id!==q.session) throw Object.assign(Error('终端会话已失效'),{status:410})
     if (['.quit','.exit'].includes(q.sql.trim())) {terminal=null;return {output:'会话已关闭。'}}
-    if (!terminal) terminal={id:crypto.randomUUID(),name}
+    if (!terminal) terminal={id:sessionId(),name}
     if (terminal.name!==name) throw Error('请先关闭旧会话。')
     try {
       if (!terminal.vm) {

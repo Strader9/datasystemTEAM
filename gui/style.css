@@ -70,3 +70,32 @@ header{border-bottom:1px solid var(--edge);padding-bottom:23px}h1{font-size:clam
 #import-controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}#file-sheet{max-width:100%;padding:6px;color:var(--ink);background:var(--card)}.actions{flex-wrap:wrap}
 #query .bar, #query .actions { flex-wrap: wrap }
 #simulate { color: #96e5d0; border-color: #39786c }
+
+/* Touch devices, display cutouts and split view */
+body{padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+main,.panel,.bar,.actions,header>div{min-width:0}
+@supports(height:100dvh){main{min-height:100dvh}}
+@media (pointer:coarse),(max-width:850px){
+  input,textarea,select,#sql,#terminal-input,#db{font-size:16px!important}
+  button,select,.file-picker,input:not([type=file]){min-height:44px}
+  button,.file-picker{touch-action:manipulation}
+  #sql,#terminal-input{scroll-margin-block:16px}
+  .rail nav,.bar,.actions,header{flex-wrap:wrap}
+  .scroll{overscroll-behavior-inline:contain}
+}
+@media(max-width:850px){
+  main{grid-template-columns:minmax(0,1fr);min-height:0}
+  .rail nav{gap:5px}
+  .rail nav button{flex:1 1 auto;justify-content:center}
+  header label,header input,#db,select,input{max-width:100%}
+  .bar,.actions{gap:8px}
+  .actions button{flex:1 1 auto}
+  .plan,pre,.terminal-output{overflow-wrap:anywhere}
+}
+@media(max-width:480px){
+  main{padding:18px 12px 32px}
+  .rail{padding:12px}
+  #terminal-form{grid-template-columns:minmax(0,1fr) auto}
+  #terminal-prompt{grid-column:1/-1}
+  kbd{display:none}
+}

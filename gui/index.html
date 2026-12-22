@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>DataSystem Scale · 查询工作台</title>
 <link rel="stylesheet" href="/style.css">
 <aside class="rail">
@@ -16,10 +16,10 @@
   </nav>
 </aside>
 <main>
-  <header><div><h1 id="viewTitle">条件发现</h1><label>数据库目录 <input id="db" placeholder="默认 · data"></label></div><button id="demo">运行示例 ↗</button></header>
+  <header><div><h1 id="viewTitle">条件发现</h1><label>数据库目录 <input autocapitalize="off" autocorrect="off" id="db" placeholder="默认 · data"></label></div><button id="demo">运行示例 ↗</button></header>
   <section class="panel" id="query" hidden>
     <div class="bar"><h2>SQL 编辑器</h2><div class="actions"><button id="simulate" title="在私有事务中执行整份脚本，结束后自动回滚">模拟并回滚</button><button id="script">运行整份脚本</button><button id="compare">对比执行计划</button><button class="primary" id="run">运行 SQL <kbd>Ctrl ↵</kbd></button></div></div>
-    <textarea id="sql" aria-label="SQL 编辑器" spellcheck="false">SELECT id FROM samples WHERE id IN (3, 5001, 9000);</textarea>
+    <textarea id="sql" aria-label="SQL 编辑器" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off">SELECT id FROM samples WHERE id IN (3, 5001, 9000);</textarea>
 
   </section>
   <section class="panel" id="files" hidden>
@@ -52,7 +52,7 @@
   <section class="panel" id="terminal" hidden>
     <div class="bar"><div><h2>SQL 终端</h2><span id="terminal-db"></span></div><button id="terminal-reset" disabled>关闭会话</button></div>
     <pre id="terminal-output" role="log" aria-label="终端输出">输入 SQL 或 .help。按 Enter 执行，Shift+Enter 换行。</pre>
-    <form id="terminal-form"><label for="terminal-input" id="terminal-prompt">db&gt;</label><textarea id="terminal-input" rows="2" spellcheck="false" placeholder="例如 .tables 或 BEGIN;"></textarea><button class="primary" type="submit">执行</button></form>
+    <form id="terminal-form"><label for="terminal-input" id="terminal-prompt">db&gt;</label><textarea id="terminal-input" rows="2" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="例如 .tables 或 BEGIN;"></textarea><button class="primary" type="submit">执行</button></form>
   </section>
   <div class="status" id="status" role="status">首次使用可点「运行示例」，自动准备数据和索引。</div>
 </main>
