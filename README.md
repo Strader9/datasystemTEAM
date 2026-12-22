@@ -687,3 +687,36 @@ python3 scale/gateway.py data service-state service-replicas
 每个连接发送一行 UTF-8 参数请求 JSON（含换行最多 1 MiB），读取一行 JSON。服务按 SO_PEERCRED 取得 UID，每次读取策略。reader 使用 --request-read-only 在 SQL 解析后限制为查询，writer 可额外插入、更新和删除。未授权默认拒绝。该权限仅覆盖服务入口，不限制直接访问文件的账户。audit.jsonl 记录选主、请求标识、用户、派发、结果、发送失败和复制事件，不记录 SQL 明文及参数。记录不是防篡改日志。缺少完成记录、连接中断或返回 uncertain 时先核实主库，不要自动重试写入。
 
 服务串行处理请求，写入后在回复成功前生成并校验独立全量副本，空闲时约每秒检查版本。主库提交与副本发布并非原子操作。每次刷新保留旧版本，需规划容量、监控延迟及归档，不适合高频大库写入。此模式不提供增量日志流复制。运行 `python3 scale/check-gateway.py` 可在临时目录演练角色拒绝、复制和终止主进程后的接管。
+
+### 多节点发布实验（Linux，小库专用）
+
+`scale/gateway.py --cluster` 把 etcd v3 当作权威提交存储。它与前面的单机模式分开部署。使用专用的 etcd 集群和独立命名空间，只有受信任的服务账户可读写。远端使用 HTTPS，配置中 ca、cert、key 是服务账户可读的证书文件路径。明文 HTTP 仅允许本机 IPv4 回环测试。示例 cluster.json 如下。
+
+```json
+{"name":"demo","servers":["https://db1:2379","https://db2:2379","https://db3:2379"],"ca":"/etc/scale/ca.pem","cert":"/etc/scale/client.pem","key":"/etc/scale/client.key","ttl":30}
+```
+
+初始化只执行一次。先停写旧库，确认其物理校验通过。为每个候选服务准备独立的私有工作父目录、状态目录和角色策略，使用相同的集群配置。第三个位置参数在集群模式下保留以兼容单机接口。不要在同一状态目录混用两种模式。
+
+```sh
+python3 scale/gateway.py seed-db state unused --cluster cluster.json --bootstrap
+python3 scale/gateway.py workspace state unused --cluster cluster.json --audit-key /etc/scale/audit.key
+```
+
+初始化从核验快照上传，只在空命名空间创建头记录。初始化进程退出后等租约过期。每台候选主机运行第二条命令，使用本地 Unix 套接字，客户端需自行发现并重连当前服务。候选者在获得租约后从已发布版本恢复，运行 --recover 和 --verify。事务在私有目录执行。服务扫描重做副本，按 4096 字节分块，以 SHA-256 标识页，只上传缺失块。一次 etcd 条件事务同时比较领导者令牌和前一版本，再切换权威头记录。失去租约或多数派时不得用私有目录继续对外服务。请求超时或断线时先核实结果，避免重复提交。应由进程管理器重启异常退出的候选者。
+
+这是同步发布 WAL 页映像的原型。每次提交仍遍历整个清单，候选者接管时重建全库，未实现持续重放日志的热备、自动路由、页回收或租约期间的长任务保活。头记录上限 400000 字节，孤立页和旧页会占用容量，应监控 etcd 配额。禁用未经协调的外部写入。需独立保存整个一致版本的备份，禁止单独回滚头记录。请勿用于唯一生产副本。手动 CI 通过 check-cluster.py 在回环网络运行三个 etcd 进程，覆盖节点退出、少数派拒绝、旧主隔离和两个独立目录接管，未模拟真实跨机掉电。
+
+### 受限读取与审计
+
+roles.json 可为某个 UID 配置 `{"1003":{"select":{"orders":["id","amount"]}}}`。该用户只接受形如 `{"table":"orders","columns":["id"]}` 的投影请求。仅允许简单标识符，拒绝原始 SQL、表达式及写入。原 reader 和 writer 仍拥有全库相应权限，文件直连不会经过策略。
+
+启用 --audit-key 前单独归档旧的未签名日志，使用新的日志路径所在状态目录或空日志。密钥至少 32 个随机字节，仅服务账户可读写，按节点分开保存。每条记录使用 HMAC-SHA256 关联上一条标签，启动时逐条复核，修改、插入或重排导致验证失败。请把最新标签和记录数定期保存在独立受信任的位置。单靠本地链无法发现整段尾部丢失、旧日志回滚或持钥者改写。日志只覆盖网关事件，未覆盖直连操作。
+
+### Linux 求解资源隔离
+
+```sh
+python3 scale/isolated-solver.py --memory-mib 256 --cpu-seconds 300 --cores 1 --file-mib 512 -- --solve-quota costs.u32 64 checkpoints 2
+```
+
+独立进程降低调度优先级并设置 CPU 亲和性、虚拟地址空间、CPU 时间和单文件大小上限。多个任务仍会竞争磁盘和内存，单文件限制不等同于总磁盘配额。check-isolation.py 在临时数据库限制写文件大小，检查失败后提交清单不变、恢复后旧数据可读，并在千万行求解期间发起普通写入。该检查未覆盖物理掉电、设备缓存失效或真实磁盘坏块。

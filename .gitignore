@@ -1,4 +1,5 @@
 /target/
+/scale/__pycache__/
 /data/
 /dist/
 /lite/target/

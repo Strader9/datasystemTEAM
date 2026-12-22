@@ -9,6 +9,7 @@ import tempfile
 import time
 
 import standby
+from guard import Audit
 
 engine = Path(sys.argv[1]) if len(sys.argv) > 1 else standby.ENGINE
 with tempfile.TemporaryDirectory() as tmp:
@@ -19,6 +20,11 @@ with tempfile.TemporaryDirectory() as tmp:
     args = [sys.executable, str(Path(__file__).with_name("gateway.py")), db,
             state, archive, "--engine", engine]
 
+    key = state / "private.key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    args.extend(["--audit-key", key])
+
     def role(name):
         (state / "roles.json").write_text(json.dumps({str(os.getuid()): name}))
 
@@ -26,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(10)
             client.connect(str(state / "scale.sock"))
-            client.sendall(json.dumps({"sql": sql}).encode() + b"\n")
+            client.sendall(json.dumps(sql if isinstance(sql, dict) else {"sql": sql}).encode() + b"\n")
             with client.makefile("rb") as stream:
                 return json.loads(stream.readline())
 
@@ -50,6 +56,11 @@ with tempfile.TemporaryDirectory() as tmp:
         procs.append(subprocess.Popen(args))
         read = "SELECT id FROM t ORDER BY id"
         assert request(read)["error"] == "denied"
+        role({"select": {"t": ["id"]}})
+        assert request({"table": "t", "columns": ["id"]})["rows"] == [[1]]
+        assert request({"table": "t", "columns": ["secret"]})["error"] == "denied"
+        assert request({"table": "x", "columns": ["id"]})["error"] == "denied"
+        assert request(read)["error"] == "denied"
         role("reader")
         assert request(read)["rows"] == [[1]]
         assert request("/*test*/ DELETE FROM t")["error"] == "rejected"
@@ -69,8 +80,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request("INSERT INTO t VALUES(3)")["status"]
         records = events()
         assert len({e["epoch"] for e in records}) == 2
-        assert sum(e["event"] == "finished" for e in records) == 7
+        assert sum(e["event"] == "finished" for e in records) == 11
         assert sum(e["event"] == "replicated" for e in records) == 4
+        Audit(state, key)
+        tampered = state / "tampered"
+        tampered.mkdir()
+        (tampered / "audit.jsonl").write_text((state / "audit.jsonl").read_text().replace(
+            '"event": "elected"', '"event": "changed"', 1))
+        try:
+            Audit(tampered, key)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("changed audit accepted")
         print("peer roles, audit, replica and leader kill/takeover OK")
     finally:
         for proc in procs:

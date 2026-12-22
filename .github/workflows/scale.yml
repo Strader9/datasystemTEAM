@@ -46,7 +46,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           python3 scale/check-gateway.py
+          python3 scale/check-isolation.py target/release/datasystem_team
           node scale/check-concurrency.mjs 2
+      - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
+        run: |
+          mkdir -p target/scale-etcd-test
+          (cd target/scale-etcd-test && apt-get download etcd-server && dpkg-deb -x etcd-server*.deb .)
+          python3 scale/check-cluster.py target/release/datasystem_team target/scale-etcd-test/usr/bin/etcd
       - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 90
         run: node scale/check-concurrency.mjs 100

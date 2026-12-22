@@ -12,22 +12,23 @@ import time
 import uuid
 
 import standby
+import tempfile
+from guard import Audit, projection
+from cluster import Cluster
 
 
-def serve(db, state, archive, engine):
+def serve(db, state, archive, engine, keyfile=None, cluster=None):
     # All contenders must use one private database and one trusted state directory.
     if state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o022:
         raise PermissionError("state must be owned by service and not group/world writable")
     with (db / "gateway.lock").open("a+b") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         epoch = uuid.uuid4().hex
+        journal = Audit(state, keyfile)
 
         def audit(event, **fields):
             row = dict(ns=time.time_ns(), epoch=epoch, pid=os.getpid(), event=event, **fields)
-            with (state / "audit.jsonl").open("a", encoding="utf8") as log:
-                log.write(json.dumps(row) + "\n")
-                log.flush()
-                os.fsync(log.fileno())
+            journal.append(row)
 
         def invoke(*args, data=b""):
             # A surviving writer keeps the lease until it exits.
@@ -43,14 +44,21 @@ def serve(db, state, archive, engine):
         checked("--verify", db)
         # This archive is exclusively managed by the elected service.
         stale = archive / ".publishing"
-        if stale.exists():
+        if not cluster and stale.exists():
             stale.rename(archive / (".interrupted-" + epoch))
             audit("interrupted_refresh")
         copied = None
 
         def refresh():
             nonlocal copied
+            if cluster:
+                cluster.fence()
             if (db / "current-generation").read_text() != copied:
+                if cluster:
+                    cluster.publish(db)
+                    copied = (db / "current-generation").read_text()
+                    audit("replicated", generation=copied, uploaded=cluster.uploaded)
+                    return
                 receipt = standby.publish(db, archive, checked)
                 copied = receipt["generation"]
                 audit("replicated", **receipt)
@@ -91,9 +99,17 @@ def serve(db, state, archive, engine):
                         role = roles.get(str(uid))
                         with conn.makefile("rb") as stream:
                             data = stream.readline(1048577)
+                        if isinstance(role, dict) and len(data) <= 1048576 and data.endswith(b"\n"):
+                            try:
+                                data = projection(role, data) + b"\n"
+                                role = "reader"
+                            except (KeyError, TypeError, ValueError, AttributeError):
+                                role = None
                         if role in ("reader", "writer") and len(data) <= 1048576 and data.endswith(b"\n"):
                             mode = "--request-read-only" if role == "reader" else "--request"
                             audit("dispatch", role=role, size=len(data), **tag)
+                            if cluster:
+                                cluster.fence()
                             proc = invoke(mode, db, data=data)
                             if proc.returncode:
                                 if proc.returncode < 0 or b"outcome uncertain" in proc.stderr:
@@ -105,10 +121,12 @@ def serve(db, state, archive, engine):
                                 result = json.loads(proc.stdout)
                                 status = result.get("status", "query")
                                 refresh()
-                    except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+                    except (ValueError, AttributeError, OSError, subprocess.SubprocessError, RuntimeError):
                         status = "uncertain"
                         result = {"error": "outcome uncertain, inspect before retry"}
                     audit("finished", status=status, **tag)
+                    if cluster and status == "uncertain":
+                        raise RuntimeError("uncertain outcome, discard private workspace")
                     try:
                         conn.sendall(json.dumps(result).encode() + b"\n")
                     except OSError:
@@ -120,8 +138,35 @@ if __name__ == "__main__":
     for name in ("db", "state", "archive"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--engine", type=Path, default=standby.ENGINE)
+    parser.add_argument("--audit-key", type=Path)
+    parser.add_argument("--cluster", type=Path)
+    parser.add_argument("--bootstrap", action="store_true")
     args = parser.parse_args()
     if not args.db.is_dir() or not args.state.is_dir():
         parser.error("expected an existing database and service state directory")
     os.umask(0o077)
-    serve(args.db.resolve(), args.state.resolve(), args.archive.resolve(), args.engine.resolve())
+    if args.cluster:
+        cluster = Cluster(json.loads(args.cluster.read_text()), args.engine.resolve())
+        while not cluster.acquire():
+            time.sleep(1)
+        head = cluster.get("head")
+        if args.bootstrap:
+            if head is not None:
+                raise ValueError("cluster already initialized")
+            with tempfile.TemporaryDirectory() as tmp:
+                seed = Path(tmp) / "seed"
+                subprocess.run([cluster.engine, "--backup", args.db.resolve(), seed], check=True)
+                cluster.publish(seed / "db")
+        elif head is None:
+            raise ValueError("bootstrap cluster before serving")
+        else:
+            with tempfile.TemporaryDirectory(dir=args.db) as tmp:
+                private = Path(tmp).resolve() / "db"
+                cluster.restore(private, head)
+                serve(private, args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
+                      args.audit_key, cluster)
+    elif args.bootstrap:
+        parser.error("--bootstrap requires --cluster")
+    else:
+        serve(args.db.resolve(), args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
+              args.audit_key)
