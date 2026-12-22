@@ -66,7 +66,9 @@ pub(super) fn fixed_rank(
     if let Some(p) = best {
         return Ok(p);
     }
-    // Multi-row ranks still use the general exact search.
+    if let Some(result) = rank::independent(items, gaps, main, k) {
+        return result;
+    } // Shared groups use the general exact search.
     let mut cells = 0i128;
     for (item, choices) in items.iter().zip(options.iter_mut()) {
         if item.groups.is_empty() || item.lo == item.hi {

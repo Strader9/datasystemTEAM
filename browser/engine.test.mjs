@@ -252,3 +252,17 @@ test('outer joins preserve missing matches and trace middle-table edits', async 
   assert.equal(r.lines.filter(x=>x==='ASSERT OK').length,3)
   assert.equal(r.files,undefined)
 })
+
+test('joint plans distinguish physical tables and roll back both edits', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('joint'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('joint-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('A\t4\t5\t9\t2\t0\t0\t2\t1'))
+  assert.ok(r.lines.some(line=>line.endsWith('\twages\t1')))
+  assert.ok(r.lines.some(line=>line.endsWith('\tbonuses\t1')))
+  assert.equal(r.lines.filter(line=>line==='ASSERT OK').length,4)
+  assert.equal(r.files,undefined)
+})

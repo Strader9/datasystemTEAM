@@ -2,7 +2,10 @@ use super::*;
 type Choices = BTreeMap<i64, Vec<usize>>;
 
 mod chain;
+mod joint;
 mod optimize;
+mod rank;
+mod sparse;
 fn local(s: &Scalar, cols: &std::ops::Range<usize>) -> bool {
     match s {
         Scalar::Column(i) => cols.contains(i),
@@ -18,6 +21,7 @@ impl Linked {
         source: Source,
         filter: Option<&Predicate>,
         sink: Option<&mut OutputSink<'_>>,
+        limit: usize,
     ) -> Result<Stats> {
         let owner = source
             .inputs
@@ -30,10 +34,10 @@ impl Linked {
         };
         let cols = start..*end;
         let mut names = HashSet::new();
-        if source.join_tests.is_empty()
-            || source.inputs.iter().any(|(t, _)| !names.insert(t))
-            || cols.contains(&self.group)
-        {
+        if !self.extras.is_empty() || source.inputs.iter().any(|(t, _)| !names.insert(t)) {
+            return self.joint(store, fields, source, filter, sink, limit);
+        }
+        if source.join_tests.is_empty() || cols.contains(&self.group) {
             return Err("rejoin requires distinct tables and a separate group table".into());
         }
         let Bounds::Interval(lo, hi) = &self.bounds else {
@@ -89,38 +93,9 @@ impl Linked {
             if leader.is_some() && self.rank.is_none() {
                 lo = old
             }
-            let mut values = BTreeSet::from([old]);
-            if stable { /* Only evaluate the original membership. */
-            } else if let Some(stage) = sparse {
-                // All nonmatching integers have an empty footprint. Only the
-                // closest on either side can minimize movement.
-                for (key, _) in stage.range(Int(lo)..=Int(hi)) {
-                    if let Int(v) = key {
-                        values.insert(*v);
-                    }
-                }
-                for step in [-1, 1] {
-                    let mut v = old;
-                    while let Some(n) = v.checked_add(step) {
-                        if n < lo || n > hi {
-                            break;
-                        }
-                        if !values.contains(&n) {
-                            values.insert(n);
-                            break;
-                        }
-                        v = n;
-                    }
-                }
-            } else {
-                if i128::from(hi) - i128::from(lo) > 2_000_000 {
-                    return Err("rejoin candidate budget exceeded".into());
-                }
-                values.extend(lo..=hi);
-            }
-
             let mut choices = Choices::new();
-            for v in values {
+            let mut empty = None::<i64>;
+            let mut visit = |v: i64| -> Result<()> {
                 row[self.amount] = Int(v);
                 let mut groups = BTreeSet::new();
                 work += 1;
@@ -129,9 +104,55 @@ impl Linked {
                 }
                 chain.collect(0, &mut row, &mut groups, &mut work)?;
                 if v != old && self.rank.is_none() && leader.is_some_and(|i| !groups.contains(&i)) {
-                    continue;
+                    return Ok(());
                 }
-                choices.insert(v, groups.into_iter().collect());
+                if groups.is_empty() {
+                    if empty.is_none_or(|prev| v.abs_diff(old) < prev.abs_diff(old)) {
+                        empty = Some(v)
+                    }
+                } else {
+                    choices.insert(v, groups.into_iter().collect());
+                }
+                Ok(())
+            };
+            visit(old)?;
+            if !stable && lo < hi {
+                if let Some(stage) = sparse {
+                    for (key, _) in stage.range(Int(lo)..=Int(hi)) {
+                        if let Int(v) = key
+                            && *v != old
+                        {
+                            visit(*v)?
+                        }
+                    }
+                    if stage.contains_key(&Int(old)) {
+                        for step in [-1, 1] {
+                            let mut v = old;
+                            while let Some(n) = v.checked_add(step) {
+                                if n < lo || n > hi {
+                                    break;
+                                }
+                                if !stage.contains_key(&Int(n)) {
+                                    visit(n)?;
+                                    break;
+                                }
+                                v = n;
+                            }
+                        }
+                    }
+                } else {
+                    if i128::from(hi) - i128::from(lo) > 2_000_000 {
+                        return Err("rejoin candidate budget exceeded".into());
+                    }
+                    for v in lo..=hi {
+                        if v != old {
+                            visit(v)?
+                        }
+                    }
+                }
+            }
+            if let Some(v) = empty {
+                choices.insert(v, vec![]);
             }
             let groups = choices[&old].clone();
             for &i in &groups {
@@ -149,6 +170,43 @@ impl Linked {
             seen += 1;
             Ok(())
         })?;
+        scans.insert(0, Stats::scan(left, &left_scan));
+        let keys = primary
+            .iter()
+            .map(|&i| format!("key_{}", fields[i].name))
+            .collect::<Vec<_>>();
+        self.finish(
+            sink,
+            keys,
+            ids,
+            totals,
+            items,
+            options,
+            stable,
+            scans,
+            seen,
+            format!("Rejoin candidates_and_checks={work}"),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        self,
+        sink: Option<&mut OutputSink<'_>>,
+        keys: Vec<String>,
+        ids: &BTreeMap<Value, usize>,
+        totals: Vec<i128>,
+        items: Vec<Item>,
+        mut options: Vec<Choices>,
+        stable: bool,
+        scans: Vec<Stats>,
+        seen: usize,
+        label: String,
+    ) -> Result<Stats> {
+        if self.rank.is_some_and(|k| k == 0 || k > ids.len()) {
+            return Err("rank outside group count".into());
+        }
+        let lookup = |k: &Value| ids.get(k).copied().ok_or("unknown rejoin group");
+        let leader = self.leader.as_ref().map(lookup).transpose()?;
         let mut need = vec![0; ids.len()];
         if let Some(main) = leader {
             for (i, &t) in totals.iter().enumerate() {
@@ -162,7 +220,6 @@ impl Linked {
                 need[i] = i128::from(t) - totals[i];
             }
         }
-        scans.insert(0, Stats::scan(left, &left_scan));
         let path = if stable {
             let path = if let (Some(main), Some(k)) = (leader, self.rank) {
                 optimize::fixed_rank(&items, &mut options, &need, main, k)?
@@ -241,7 +298,7 @@ impl Linked {
                 ]
                 .map(String::from)
                 .to_vec();
-                names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
+                names.extend_from_slice(&keys);
                 out(QueryOutput::Headings(&names))?;
                 for (step, &(id, d)) in path.edits.iter().enumerate() {
                     let item = &items[id];
@@ -276,9 +333,8 @@ impl Linked {
                 self.report,
                 true,
                 leader.is_some(),
-                fields,
-                &primary,
-                &ids,
+                &keys,
+                ids,
                 &totals,
                 &after,
                 &touches,
@@ -290,7 +346,7 @@ impl Linked {
             )?;
         }
         Ok(Stats::operator(
-            &format!("Rejoin candidates_and_checks={work}"),
+            &label,
             seen,
             if self.trace {
                 touches.iter().sum::<i64>() as usize
@@ -328,15 +384,18 @@ fn solve(
     let mut high = low.clone();
     let mut rows = vec![];
     let mut best: Option<Path> = None;
-    let mut cells = 0usize;
+    let cells = options.iter().filter(|c| c.len() > 1).fold(0usize, |n, c| {
+        n.saturating_add(c.len().saturating_mul(need.len()))
+    });
+    if cells > 4_000_000 {
+        return sparse::short_plan(items, options, need, leader, rank)
+            .ok_or_else(|| "rejoin effect budget exceeded".into());
+    }
     for (id, (item, choices)) in items.iter().zip(options).enumerate() {
         if choices.len() == 1 {
             continue;
         }
-        cells = cells.saturating_add(choices.len().saturating_mul(need.len()));
-        if cells > 4_000_000 {
-            return Err("rejoin effect budget exceeded".into());
-        }
+
         let mut effects = BTreeMap::<Vec<i128>, i128>::new();
         for (&v, groups) in choices {
             let d = i128::from(v) - i128::from(item.old);
@@ -560,6 +619,13 @@ mod tests {
                     .or_insert(cost);
             }
             for (i, cost) in ranks.into_iter().enumerate() {
+                if cost.is_some_and(|c| c.0 == 1) {
+                    assert_eq!(
+                        sparse::short_plan(&items, &options, &[0, 1, 2], Some(0), Some(i + 1))
+                            .map(|p| p.cost()),
+                        cost
+                    );
+                }
                 assert_eq!(
                     solve(&items, &options, &[0, 1, 2], Some(0), Some(i + 1))
                         .ok()
@@ -568,6 +634,12 @@ mod tests {
                 );
             }
             for (target, cost) in exact {
+                if (1..=2).contains(&cost.0) {
+                    assert_eq!(
+                        sparse::short_plan(&items, &options, &target, None, None).map(|p| p.cost()),
+                        Some(cost)
+                    );
+                }
                 assert_eq!(
                     solve(&items, &options, &target, None, None).unwrap().cost(),
                     cost

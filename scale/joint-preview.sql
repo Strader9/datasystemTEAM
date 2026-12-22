@@ -1,0 +1,11 @@
+SAVEPOINT initial;
+SELECT SOLVE_JOINT(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A',9) FROM wages w JOIN bonuses b ON w.team=b.team;
+SELECT PROJECT_JOINT_RANK(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A',1) FROM wages w JOIN bonuses b ON w.team=b.team;
+SELECT TRACE_JOINT(w.team,w.v,w.lo,w.hi,b.v,b.lo,b.hi,'A',9) FROM wages w JOIN bonuses b ON w.team=b.team;
+UPDATE wages SET v=5 WHERE id=1 AND v=2;
+UPDATE bonuses SET v=3 WHERE id=1 AND v=1;
+ASSERT (SELECT SUM(v) FROM wages WHERE team='A')=6;
+ASSERT (SELECT SUM(v) FROM bonuses WHERE team='A')=3;
+ROLLBACK TO initial;
+ASSERT (SELECT v FROM wages WHERE id=1)=2;
+ASSERT (SELECT v FROM bonuses WHERE id=1)=1;

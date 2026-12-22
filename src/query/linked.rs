@@ -81,8 +81,7 @@ fn emit_plan(
     report: bool,
     dynamic: bool,
     ranks: bool,
-    fields: &[Field],
-    primary: &[usize],
+    keys: &[String],
     ids: &BTreeMap<Value, usize>,
     totals: &[i128],
     after: &[i128],
@@ -146,7 +145,7 @@ fn emit_plan(
             ]
             .map(String::from)
             .to_vec();
-            names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
+            names.extend_from_slice(keys);
             out(QueryOutput::Headings(&names))?;
             for (idx, &(id, d)) in path.edits.iter().enumerate() {
                 let item = &items[id];
@@ -553,6 +552,7 @@ pub(super) struct Linked {
     pub leader: Option<Value>,
     pub report: bool,
     rejoin: bool,
+    extras: Vec<(usize, Bounds)>,
     rank: Option<usize>,
     trace: bool,
     threshold: Option<Scalar>,
@@ -573,6 +573,30 @@ impl Linked {
         } else {
             (None, args)
         };
+        let mut extras = vec![];
+        let joint = name.contains("_JOINT");
+        let mut rest = args;
+        if joint {
+            // Each source contributes a column and two local bounds.
+            // The first literal begins the target list.
+            if args.len() < 6 {
+                return Err("expected two source triples and a goal".into());
+            }
+            rest = &args[2..];
+            while rest.len() >= 4 && literal(expression(&rest[0])?).is_err() {
+                let Scalar::Column(col) = scalar(&rest[0], fields)? else {
+                    return Err("expected joint amount column".into());
+                };
+                extras.push((
+                    col,
+                    Bounds::Interval(scalar(&rest[1], fields)?, scalar(&rest[2], fields)?),
+                ));
+                rest = &rest[3..];
+            }
+            if extras.is_empty() {
+                return Err("expected another editable source".into());
+            }
+        }
         let mut targets = BTreeMap::new();
         let key = |arg: &FunctionArg| -> Result<Value> {
             let v = literal(expression(arg)?)?;
@@ -586,6 +610,22 @@ impl Linked {
         };
         let mut rank = None;
         let (leader, lo, hi) = match name {
+            "SOLVE_JOINT_RANK" | "PROJECT_JOINT_RANK" | "TRACE_JOINT_RANK" => {
+                let [g, n] = rest else {
+                    return Err("expected group and target rank".into());
+                };
+                rank = Some(
+                    usize::try_from(integer(&literal(expression(n)?)?)?)
+                        .map_err(|_| "invalid rank")?,
+                );
+                (Some(key(g)?), &args[0], &args[1])
+            }
+            "SOLVE_JOINT_LEAD" | "PROJECT_JOINT_LEAD" | "TRACE_JOINT_LEAD" => {
+                let [g] = rest else {
+                    return Err("expected lead group".into());
+                };
+                (Some(key(g)?), &args[0], &args[1])
+            }
             "TRACE_REJOIN_RANK" | "SOLVE_REJOIN_RANK" | "PROJECT_REJOIN_RANK" => {
                 let [g, n, lo, hi] = args else {
                     return Err("expected group, target rank, lower, upper".into());
@@ -596,12 +636,18 @@ impl Linked {
                 );
                 (Some(key(g)?), lo, hi)
             }
-            "TRACE_REJOIN" | "SOLVE_REJOIN" | "PROJECT_REJOIN" | "SOLVE_GROUPS"
-            | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS" => {
-                if args.len() < 4 || args.len() % 2 != 0 {
+            "SOLVE_JOINT" | "PROJECT_JOINT" | "TRACE_JOINT" | "TRACE_REJOIN" | "SOLVE_REJOIN"
+            | "PROJECT_REJOIN" | "SOLVE_GROUPS" | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS"
+            | "PROJECT_THRESHOLDS" => {
+                let pairs = if joint {
+                    rest
+                } else {
+                    args.get(2..).unwrap_or_default()
+                };
+                if pairs.len() < 2 || pairs.len() % 2 != 0 {
                     return Err("expected lower, upper, group, target pairs".into());
                 }
-                for pair in args[2..].chunks_exact(2) {
+                for pair in pairs.chunks_exact(2) {
                     if targets
                         .insert(key(&pair[0])?, integer(&literal(expression(&pair[1])?)?)?)
                         .is_some()
@@ -632,7 +678,8 @@ impl Linked {
             threshold,
             trace: name.starts_with("TRACE"),
             rank,
-            rejoin: name.contains("REJOIN"),
+            extras,
+            rejoin: joint || name.contains("REJOIN"),
             report: name.starts_with("PROJECT"),
         }))
     }
@@ -646,7 +693,7 @@ impl Linked {
         limit: usize,
     ) -> Result<Stats> {
         if self.rejoin {
-            return self.rejoin(store, fields, source, filter, sink);
+            return self.rejoin(store, fields, source, filter, sink, limit);
         }
         let primary = source.keys(store, self.amount, false, true)?;
         if self.amount == self.group || primary.contains(&self.amount) {
@@ -768,8 +815,10 @@ impl Linked {
             self.report,
             self.threshold.is_some(),
             false,
-            fields,
-            &primary,
+            &primary
+                .iter()
+                .map(|&i| format!("key_{}", fields[i].name))
+                .collect::<Vec<_>>(),
             &ids,
             &totals,
             &after,

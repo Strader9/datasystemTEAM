@@ -1,9 +1,19 @@
 use super::*;
 use std::ops::Range;
-// Only mandatory equalities can restrict probes. Prefer the editable
-// column so wide value ranges can be reduced to actual lookup keys.
-fn key(p: &Predicate, cols: &Range<usize>, amount: usize) -> Option<(usize, usize)> {
+// An OR can use a union index if every arm probes the same outside column.
+fn key(p: &Predicate, cols: &Range<usize>, amount: usize) -> Option<(usize, Vec<usize>)> {
     match p {
+        Predicate::Or(a, b) => {
+            let (i, mut keys) = key(a, cols, amount)?;
+            let (j, other) = key(b, cols, amount)?;
+            if i != j {
+                return None;
+            }
+            keys.extend(other);
+            keys.sort_unstable();
+            keys.dedup();
+            Some((i, keys))
+        }
         Predicate::And(a, b) => [key(a, cols, amount), key(b, cols, amount)]
             .into_iter()
             .flatten()
@@ -11,7 +21,11 @@ fn key(p: &Predicate, cols: &Range<usize>, amount: usize) -> Option<(usize, usiz
         Predicate::Compare(Scalar::Column(a), BinaryOperator::Eq, Scalar::Column(b))
             if cols.contains(a) != cols.contains(b) =>
         {
-            Some(if cols.contains(a) { (*b, *a) } else { (*a, *b) })
+            Some(if cols.contains(a) {
+                (*b, vec![*a])
+            } else {
+                (*a, vec![*b])
+            })
         }
         _ => None,
     }
@@ -43,9 +57,14 @@ impl<'a> Stage<'a> {
     ) -> Self {
         let pair = key(test, &cols, amount);
         let mut index = BTreeMap::<Value, Vec<usize>>::new();
-        if let Some((_, k)) = pair {
+        if let Some((_, keys)) = &pair {
             for (i, r) in rows.iter().enumerate() {
-                index.entry(r[k - cols.start].clone()).or_default().push(i)
+                for &k in keys {
+                    let bucket = index.entry(r[k - cols.start].clone()).or_default();
+                    if bucket.last() != Some(&i) {
+                        bucket.push(i)
+                    }
+                }
             }
         }
         Self {

@@ -796,7 +796,16 @@ pub fn execute(
         if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice() {
             matches!(
                 f.name.to_string().to_ascii_uppercase().as_str(),
-                "TRACE_REJOIN"
+                "SOLVE_JOINT"
+                    | "PROJECT_JOINT"
+                    | "TRACE_JOINT"
+                    | "SOLVE_JOINT_RANK"
+                    | "PROJECT_JOINT_RANK"
+                    | "TRACE_JOINT_RANK"
+                    | "SOLVE_JOINT_LEAD"
+                    | "PROJECT_JOINT_LEAD"
+                    | "TRACE_JOINT_LEAD"
+                    | "TRACE_REJOIN"
                     | "TRACE_REJOIN_LEAD"
                     | "TRACE_REJOIN_RANK"
                     | "SOLVE_REJOIN_RANK"
