@@ -181,3 +181,12 @@ test('joined signed amounts, row bounds and transaction assertions in WASM', asy
   assert.match(bad.error,/wrong total/)
   assert.equal(bad.files,undefined)
 })
+
+test('overlapping rules count each source primary key once', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=await readFile(new URL('../scale/overlap.sql',import.meta.url),'utf8')
+  const r=(await runtime(module,[],['/db'],sql)).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('A\t8\t-9\t24\t3\t0\t3\t3'))
+  assert.ok(r.lines.includes('2\tA\t5\t2\t7\t20\t20\t1'))
+})

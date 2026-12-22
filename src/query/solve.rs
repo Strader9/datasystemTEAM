@@ -139,6 +139,7 @@ pub(super) struct Request {
     selected: Value,
     goal: Goal,
     bounds: Bounds,
+    once: bool,
 }
 impl Request {
     pub(super) fn bind(
@@ -148,6 +149,8 @@ impl Request {
         amount: usize,
         fields: &[Field],
     ) -> Result<Option<Self>> {
+        let once = name.ends_with("_ONCE");
+        let name = name.strip_suffix("_ONCE").unwrap_or(name);
         let (key, goal, limits) = match (name, args) {
             ("TRACE_SUM", [key]) => (key, Goal::Trace, &args[1..]),
             ("SOLVE_SUM", [key, total, rest @ ..]) => (
@@ -187,6 +190,7 @@ impl Request {
             selected,
             goal,
             bounds,
+            once,
         }))
     }
     pub(super) fn run(
@@ -202,7 +206,7 @@ impl Request {
         let trace = matches!(self.goal, Goal::Trace);
         let lead = matches!(self.goal, Goal::Lead);
         let joined = !source.edges.is_empty();
-        let primary = source.keys(store, self.amount, trace)?;
+        let primary = source.keys(store, self.amount, trace, self.once)?;
         if !trace && (self.amount == self.group || primary.contains(&self.amount)) {
             return Err("cannot adjust the group or primary key".into());
         }
@@ -222,14 +226,7 @@ impl Request {
         let mut locked = 0usize;
         let mut seen = 0;
         let selected = (!lead).then_some((self.group, &self.selected));
-        let scan = source.scan(store, fields, filter, selected, &mut |row| {
-            seen += 1;
-            let n = integer(&row[self.amount])?;
-            if row[self.group] != self.selected {
-                rivals.entry(vec![row[self.group].clone()])?.sums[0] += i128::from(n);
-                return Ok(());
-            }
-            let (lo, hi) = self.bounds.limits(&row, n)?;
+        let mut absorb = |key: Row, n: i64, lo: i64, hi: i64, matches: i64| -> Result<()> {
             sum += i128::from(n);
             lower += i128::from(lo);
             upper += i128::from(hi);
@@ -241,15 +238,55 @@ impl Request {
                 return Ok(());
             }
             let mut item = vec![Int(n)];
-            item.extend(primary.iter().map(|&i| row[i].clone()));
+            item.extend(key);
             if trace {
+                if self.once {
+                    item.push(Int(matches));
+                }
                 trace_rows.push(item, count - 1)?
             } else {
                 item.extend([Int(lo), Int(hi)]);
                 candidates.push(item, sort_limit)?;
             }
             Ok(())
+        };
+        let mut unique = Groups::new(group_limit, 0);
+        let scan = source.scan(store, fields, filter, selected, &mut |row| {
+            seen += 1;
+            let n = integer(&row[self.amount])?;
+            if row[self.group] != self.selected {
+                rivals.entry(vec![row[self.group].clone()])?.sums[0] += i128::from(n);
+                return Ok(());
+            }
+            let (lo, hi) = self.bounds.limits(&row, n)?;
+            let key = primary.iter().map(|&i| row[i].clone()).collect::<Row>();
+            if !self.once {
+                return absorb(key, n, lo, hi, 1);
+            }
+            // All matches refer to the same editable row. Every applicable
+            // bound must hold, including when a group spans temporary runs.
+            let state = unique.entry(key)?;
+            state.count = state.count.checked_add(1).ok_or("match count overflow")?;
+            state.extreme(0, Int(n), true);
+            state.extreme(1, Int(lo), true);
+            state.extreme(2, Int(hi), false);
+            Ok(())
         })?;
+        let (distinct, bytes) = unique.finish(|key, state| {
+            let val = |i: usize| integer(&state.extrema[i].as_ref().unwrap().0);
+            absorb(key, val(0)?, val(1)?, val(2)?, state.count)
+        })?;
+        let scan = if self.once {
+            Stats::operator(
+                &format!("DistinctSource spill_bytes={bytes}"),
+                seen,
+                distinct,
+                vec![scan],
+            )
+        } else {
+            scan
+        };
+
         if count == 0 {
             return Err("group absent from filtered input".into());
         }
@@ -338,6 +375,9 @@ impl Request {
         {
             writer.flush()?;
             spill += writer.get_ref().metadata()?.len();
+        }
+        if self.once && trace {
+            names.push("matches".into());
         }
         let mut steps = 0i64;
         if let Some(out) = &mut sink {

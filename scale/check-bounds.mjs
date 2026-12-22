@@ -46,6 +46,15 @@ try {
   run('CREATE TABLE ledger(id INT PRIMARY KEY,g INT,v INT); CREATE TABLE limits(id INT PRIMARY KEY,lo INT,hi INT);'+
       'INSERT INTO ledger VALUES '+entries.join(',')+'; INSERT INTO limits VALUES '+limits.join(',')+'; CREATE INDEX ig ON ledger(g);')
   const output=run(queries.join('\n'))
+  // Split each interval into two wider, overlapping policies. Their intersection
+  // must yield exactly the same plan, including ties and unchanged targets.
+  const rules = cases.filter((c,i)=>!i || cases[i-1].g!==c.g).flatMap(c=>c.rows.flatMap(({id,lo,hi})=>[
+    '('+[id*2,id,lo,hi+1]+')','('+[id*2+1,id,lo-1,hi]+')'
+  ]))
+  run('CREATE TABLE policy(pid INT PRIMARY KEY,id INT,lo INT,hi INT); INSERT INTO policy VALUES '+rules.join(',')+';')
+  const repeated=queries.map(sql=>sql.replace('SOLVE_SUM(', 'SOLVE_SUM_ONCE(').replace('JOIN limits','JOIN policy'))
+  assert.deepEqual(run(repeated.join('\n')),output)
+  console.log(cases.length+' overlapping-policy plans match single-policy results')
   let cursor=0, checks=0
   const batch=[],rehearsed=new Set()
   for(const {g,rows,target,cost} of cases) {

@@ -76,7 +76,13 @@ impl Source {
 
     // Follow the join tree outward from the editable table. Each newly visited
     // relation must match at most one row, regardless of the optimizer's order.
-    pub fn keys(&self, store: &Store, amount: usize, trace: bool) -> Result<Vec<usize>> {
+    pub fn keys(
+        &self,
+        store: &Store,
+        amount: usize,
+        trace: bool,
+        once: bool,
+    ) -> Result<Vec<usize>> {
         let relation = |col| self.inputs.partition_point(|(_, end)| *end <= col);
         let owner = relation(amount);
         let mut primary = Vec::new();
@@ -92,15 +98,18 @@ impl Source {
             primary.push(key.into_iter().map(|i| start + i).collect::<Vec<_>>());
             start = *end;
         }
-        if trace {
+        if trace && !once {
             return Ok(primary.into_iter().flatten().collect());
         }
         let mut reached = vec![false; self.inputs.len()];
         reached[owner] = true;
         for edge in &self.edges {
-            if edge.left == amount || edge.right == amount {
+            if !trace && (edge.left == amount || edge.right == amount) {
                 return Err("cannot adjust a join key".into());
             }
+        }
+        if once {
+            return Ok(primary.swap_remove(owner));
         }
         for _ in 0..self.edges.len() {
             let mut progress = false;

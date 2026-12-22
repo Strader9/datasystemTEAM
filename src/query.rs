@@ -837,6 +837,9 @@ pub fn execute(
                 | "SOLVE_SUM"
                 | "SOLVE_LEAD"
                 | "SUM_BOUNDS"
+                | "TRACE_SUM_ONCE"
+                | "SOLVE_SUM_ONCE"
+                | "SUM_BOUNDS_ONCE"
         )
     {
         return stability::analyze(
