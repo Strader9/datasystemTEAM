@@ -720,3 +720,14 @@ python3 scale/isolated-solver.py --memory-mib 256 --cpu-seconds 300 --cores 1 --
 ```
 
 独立进程降低调度优先级并设置 CPU 亲和性、虚拟地址空间、CPU 时间和单文件大小上限。多个任务仍会竞争磁盘和内存，单文件限制不等同于总磁盘配额。check-isolation.py 在临时数据库限制写文件大小，检查失败后提交清单不变、恢复后旧数据可读，并在千万行求解期间发起普通写入。该检查未覆盖物理掉电、设备缓存失效或真实磁盘坏块。
+
+### 真实零售数据差分测试
+
+数据来源为 Chen, D. (2015). [Online Retail](https://doi.org/10.24432/C5BW33). UCI Machine Learning Repository，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。请在仓库根目录构建 release，使用安装了 openpyxl 的 Python 3 环境。
+
+```sh
+curl -fL https://archive.ics.uci.edu/static/public/352/online+retail.zip -o target/uci-retail.zip
+python scale/check-retail.py
+```
+
+脚本校验原始压缩包的 SHA-256，读取全部 541909 条记录，增加行号、拆分国家维表、单价按万分之一英镑存为整数。保留重复行与负数量，缺失客户编号和描述在 CSV 中按空字符串处理，未测试 SQL NULL 语义。SQLite 和 Scale 读取同一份转换后的 CSV，核对汇总、商品排行、含标点文本、重复明细、跨表分组和建索引前后的偏斜键查询，再运行物理校验与恢复检查。数据库和转换文件位于临时目录。原始压缩包仅在本地 target 中保留，不随仓库分发。
