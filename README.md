@@ -642,3 +642,17 @@ node --test browser/engine.test.mjs
 将生成的 **dist** 目录直接上传到 Cloudflare Pages 即可，所有运行依赖均在目录内。也可用本地静态 HTTP 服务打开该目录。首次在线打开并完成离线缓存后，可在同一浏览器、同一站点断网刷新使用。Service Worker 需要 HTTPS 或 localhost。在线地址和 localhost 各自拥有独立数据库。
 
 浏览器数据库操作目前将所选库的文件载入内存，写提交时保存整份快照，容量受浏览器内存和站点存储配额限制。后台维护进程和操作系统路径属于桌面版；浏览器中可使用 SQL 手动执行 OPTIMIZE TABLE。WASI 运行时适配使用 @bjorn3/browser_wasi_shim 0.4.2，许可位于 browser/vendor/wasi/LICENSE。
+
+## 原生数据库物理校验与备份
+
+```sh
+datasystem_team --verify data
+datasystem_team --backup data backup-001
+datasystem_team --verify backup-001/db
+```
+
+适用于已提交 DSW2 日志的原生数据库。校验在发布共享锁下检查双清单、当前版本指针、文件集合、长度及主数据和重做副本每页的 CRC32，不执行修复。它不能验证业务约束，也不能抵御恶意篡改。失败时先保留原库和错误信息，在隔离副本上评估 `--recover`，修复后重新校验。
+
+备份目标必须位于源库外，父目录已存在，目标目录尚不存在。准备足够空间存放主数据和重做副本。复制期间允许快照读取，新事务的提交发布需等待。复制结束后释放源库锁，回读目标校验通过才将临时目录改名为 db。中断可能留下空目录或 .partial- 前缀目录，重试时使用新名称。仅使用校验通过的 db 子目录，切勿把外层目录当作数据库打开。
+
+恢复演练时将备份的 db 子目录完整复制到新的隔离路径，运行 `--verify` 并核对关键业务查询。停写并保留旧库后再切换应用路径。这是整库快照，无法恢复快照之后的写入。请独立保存异机副本并定期演练。运行 `python scale/check-backup.py` 可对 release 程序执行临时库故障测试。

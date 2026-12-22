@@ -417,6 +417,114 @@ pub(super) fn recover(base: &Path) -> Result<()> {
     Ok(())
 }
 
+// Require a settled DSW2 commit. Never repair or advance the source pointer.
+fn settled(base: &Path) -> Result<(Log, Vec<u8>)> {
+    let (m, bytes, degraded) = inspect(base)?.ok_or("no committed WAL")?;
+    if degraded || fs::read(base.join("current-generation"))? != m.generation.as_bytes() {
+        return Err("incomplete commit, run --recover first".into());
+    }
+    if !bytes.starts_with(b"DSW2") {
+        return Err("verification requires a DSW2 commit".into());
+    }
+    for root in [base.join(&m.generation), dir(base, &m.generation)] {
+        if !fs::symlink_metadata(&root)?.is_dir() {
+            return Err("invalid generation directory".into());
+        }
+        let redo = root == dir(base, &m.generation);
+        if redo && !fs::symlink_metadata(root.join(".journal"))?.is_file() {
+            return Err("invalid redo journal".into());
+        }
+        for entry in fs::read_dir(&root)? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| "invalid filename")?;
+            if !(m.files.contains_key(&name) || redo && name == ".journal") {
+                return Err(format!("unexpected file in committed generation: {name}").into());
+            }
+        }
+        for name in m.files.keys() {
+            if !fs::symlink_metadata(root.join(name))?.is_file() {
+                return Err(format!("invalid database file: {name}").into());
+            }
+        }
+    }
+    Ok((m, bytes))
+}
+
+pub fn verify(base: &Path) -> Result<usize> {
+    let lock = File::open(base.join("publication.lock"))?;
+    lock.lock_shared()?;
+    let (m, _) = settled(base)?;
+    for root in [base.join(&m.generation), dir(base, &m.generation)] {
+        for (name, img) in &m.files {
+            let path = root.join(name);
+            if !verified(&path, img)? {
+                return Err(format!("WAL checksum mismatch: {}", path.display()).into());
+            }
+        }
+    }
+    Ok(m.files.len())
+}
+
+pub fn backup(base: &Path, target: &Path) -> Result<usize> {
+    let base = base.canonicalize()?;
+    let parent = target.parent().ok_or("invalid backup destination")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if parent.canonicalize()?.starts_with(&base) {
+        return Err("backup must be outside database".into());
+    }
+    let lock = File::open(base.join("publication.lock"))?;
+    lock.lock_shared()?;
+    let (m, bytes) = settled(&base)?;
+    fs::create_dir(target)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".partial-")
+        .tempdir_in(target)?;
+    let tmp = staging.path();
+    for root in [
+        PathBuf::from(&m.generation),
+        dir(Path::new(""), &m.generation),
+    ] {
+        let out = tmp.join(&root);
+        fs::create_dir(&out)?;
+        for (name, img) in &m.files {
+            let src = base.join(&root).join(name);
+            let file = File::create_new(out.join(name))?;
+            let check = copy_pages(&src, std::io::BufWriter::new(&file))?;
+            if check.len != img.len || check.pages != img.pages {
+                return Err(format!("WAL checksum mismatch: {}", src.display()).into());
+            }
+            file.set_modified(img.modified)?;
+            file.sync_all()?;
+        }
+        if root != PathBuf::from(&m.generation) {
+            File::create_new(out.join(".journal"))?.sync_all()?;
+        }
+        sync_directory(&out)?;
+    }
+    drop(lock);
+    for name in ["commit.wal", "commit.mirror"] {
+        replace(synced(tmp, &bytes)?, &tmp.join(name))?;
+    }
+    replace(
+        synced(tmp, m.generation.as_bytes())?,
+        &tmp.join("current-generation"),
+    )?;
+    File::create_new(tmp.join("publication.lock"))?.sync_all()?;
+    sync_directory(tmp)?;
+    let count = verify(tmp)?;
+    failpoint("before_backup_publish");
+    fs::rename(tmp, target.join("db"))?;
+    sync_directory(target)?;
+    sync_directory(parent)?;
+    Ok(count)
+}
+
 pub fn scrub(base: &Path) -> Result<usize> {
     if !base.join("commit.wal").is_file() && !base.join("commit.mirror").is_file() {
         return Err("no committed WAL".into());

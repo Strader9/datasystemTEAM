@@ -90,6 +90,29 @@ fn run() -> Result<()> {
         return file_import::command(&mode.to_string_lossy(), args.collect());
     }
     #[cfg(not(target_os = "wasi"))]
+    if args.next_if(|s| s == "--verify").is_some() {
+        let usage = "expected --verify DATABASE";
+        let path = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        let files = storage::wal::verify(Path::new(&path))?;
+        println!("VERIFY files={files}");
+        return Ok(());
+    }
+    #[cfg(not(target_os = "wasi"))]
+    if args.next_if(|s| s == "--backup").is_some() {
+        let usage = "expected --backup DATABASE NEW_DIRECTORY";
+        let source = args.next().ok_or(usage)?;
+        let target = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        let files = storage::wal::backup(Path::new(&source), Path::new(&target))?;
+        println!("BACKUP files={files}");
+        return Ok(());
+    }
+    #[cfg(not(target_os = "wasi"))]
     if args.next_if(|s| s == "--recover").is_some() {
         let path = PathBuf::from(args.next().ok_or("expected --recover <database>")?);
         if args.next().is_some() {
