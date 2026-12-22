@@ -33,6 +33,18 @@ enum OutputFormat {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(not(target_os = "wasi"))]
+    if args.next_if(|s| s == "--solve-stream").is_some() {
+        let a = args.collect::<Vec<_>>();
+        if !(2..=3).contains(&a.len()) {
+            return Err("expected --solve-stream MODEL.jsonl WORK_DIR [FACTS.bin]".into());
+        }
+        return solver::stream::command(
+            Path::new(&a[0]),
+            Path::new(&a[1]),
+            a.get(2).map(Path::new),
+        );
+    }
+    #[cfg(not(target_os = "wasi"))]
     if args.next_if(|s| s == "--solve-quota").is_some() {
         let usage = "expected --solve-quota COSTS.u32 K CHECKPOINT_DIR WORKERS";
         let a = args.collect::<Vec<_>>();

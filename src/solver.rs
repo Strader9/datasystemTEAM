@@ -5,6 +5,8 @@ mod frontier;
 mod model;
 #[cfg(not(target_os = "wasi"))]
 pub(crate) mod quota;
+#[cfg(not(target_os = "wasi"))]
+pub(crate) mod stream;
 pub(crate) use frontier::Frontier;
 pub(crate) use model::command;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
