@@ -1,0 +1,14 @@
+SAVEPOINT initial;
+SELECT SOLVE_REJOIN_LEAD(t.team,s.v,'A',s.lo,s.hi) FROM scores s JOIN tiers t ON s.v=t.mark;
+SELECT PROJECT_REJOIN_LEAD(t.team,s.v,'A',s.lo,s.hi) FROM scores s JOIN tiers t ON s.v=t.mark;
+SELECT SOLVE_REJOIN(t.team,s.v,s.lo,s.hi,'A',11,'B',0,'C',3) FROM scores s JOIN tiers t ON s.v=t.mark;
+SELECT PROJECT_REJOIN(t.team,s.v,s.lo,s.hi,'A',11,'B',0,'C',3) FROM scores s JOIN tiers t ON s.v=t.mark;
+SELECT TRACE_REJOIN_LEAD(t.team,s.v,'A',s.lo,s.hi) FROM scores s JOIN tiers t ON s.v=t.mark;
+SELECT TRACE_REJOIN(t.team,s.v,s.lo,s.hi,'A',11,'B',0,'C',3) FROM scores s JOIN tiers t ON s.v=t.mark;
+UPDATE scores SET v=7 WHERE id=1 AND v=5;
+UPDATE scores SET v=3 WHERE id=3 AND v=1;
+ASSERT (SELECT SUM(v) FROM scores WHERE v IN (4,7))=11;
+ASSERT (SELECT COUNT(*) FROM scores WHERE v=5)=0;
+ASSERT (SELECT SUM(v) FROM scores WHERE v=3)=3;
+ROLLBACK TO initial;
+ASSERT (SELECT SUM(v) FROM scores)=10;

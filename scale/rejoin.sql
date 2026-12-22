@@ -1,0 +1,4 @@
+CREATE TABLE scores(id INT PRIMARY KEY,v INT,lo INT,hi INT);
+CREATE TABLE tiers(id INT PRIMARY KEY,mark INT,team TEXT);
+INSERT INTO scores VALUES(1,5,0,3000000000),(2,4,4,4),(3,1,1,3);
+INSERT INTO tiers VALUES(1,5,'B'),(2,4,'A'),(3,7,'A'),(4,7,'A'),(5,3,'C');

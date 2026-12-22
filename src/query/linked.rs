@@ -3,7 +3,167 @@ use super::solve::{Bounds, expression, integer, scalar};
 use super::*;
 use Value::Int;
 
+mod rejoin;
+// Each group constrains x, y, x+y or neither. After ruling out one
+// edit, a feasible pair with the least movement is globally optimal.
+fn pair_plan(vars: &[(usize, i128, i128, Vec<usize>)], need: &[i128]) -> Option<Path> {
+    if vars
+        .len()
+        .saturating_mul(vars.len())
+        .saturating_mul(need.len())
+        > 4_000_000
+    {
+        return None;
+    }
+    let mut best: Option<Path> = None;
+    let mut mask = vec![0usize; need.len()];
+    for (k, (a, al, ah, ga)) in vars.iter().enumerate() {
+        for &i in ga {
+            mask[i] = 1
+        }
+        'pair: for (b, bl, bh, gb) in &vars[k + 1..] {
+            for &i in gb {
+                mask[i] |= 2
+            }
+            let mut rhs = [Some(0), None, None, None];
+            let mut consistent = true;
+            for (&bits, &v) in mask.iter().zip(need) {
+                if *rhs[bits].get_or_insert(v) != v {
+                    consistent = false;
+                    break;
+                }
+            }
+            for &i in gb {
+                mask[i] &= 1
+            }
+            if !consistent {
+                continue 'pair;
+            }
+            let (x, y) = match rhs {
+                [_, Some(x), Some(y), sum] if sum.is_none_or(|s| s == x + y) => (x, y),
+                [_, Some(x), None, Some(s)] => (x, s - x),
+                [_, None, Some(y), Some(s)] => (s - y, y),
+                [_, None, None, Some(s)] => {
+                    let lo = (*al).max(s - bh);
+                    let hi = (*ah).min(s - bl);
+                    if lo > hi {
+                        continue;
+                    }
+                    let x = 0i128.clamp(lo, hi);
+                    (x, s - x)
+                }
+                _ => continue,
+            };
+            let movement = x.abs() + y.abs();
+            if x != 0
+                && y != 0
+                && (*al..=*ah).contains(&x)
+                && (*bl..=*bh).contains(&y)
+                && best.as_ref().is_none_or(|p| movement < p.movement)
+            {
+                best = Some(Path {
+                    edits: vec![(*a, x), (*b, y)],
+                    movement,
+                })
+            }
+        }
+        for &i in ga {
+            mask[i] = 0
+        }
+    }
+    best
+}
+
 mod threshold;
+#[allow(clippy::too_many_arguments)]
+fn emit_plan(
+    mut sink: Option<&mut OutputSink<'_>>,
+    report: bool,
+    dynamic: bool,
+    ranks: bool,
+    fields: &[Field],
+    primary: &[usize],
+    ids: &BTreeMap<Value, usize>,
+    totals: &[i128],
+    after: &[i128],
+    touches: &[i64],
+    entered: &[i64],
+    exited: &[i64],
+    affected: &[i64],
+    items: &[Item],
+    path: &Path,
+) -> Result<()> {
+    if let Some(out) = &mut sink {
+        if report {
+            let mut names = [
+                "group_key",
+                "old_total",
+                "delta",
+                "new_total",
+                "changed_rows",
+            ]
+            .map(String::from)
+            .to_vec();
+            if dynamic {
+                names.extend(["entered".to_owned(), "exited".to_owned()]);
+                if ranks {
+                    names.extend(["old_rank".to_owned(), "new_rank".to_owned()]);
+                }
+            }
+            out(QueryOutput::Headings(&names))?;
+            let sorted = |values: &[i128]| {
+                let mut v = values.to_vec();
+                v.sort_unstable();
+                v
+            };
+            let rankings = ranks.then(|| (sorted(totals), sorted(after)));
+            for (key, &i) in ids {
+                let mut row = vec![
+                    key.clone(),
+                    wide(totals[i]),
+                    wide(after[i] - totals[i]),
+                    wide(after[i]),
+                    Int(touches[i]),
+                ];
+                if dynamic {
+                    row.extend([Int(entered[i]), Int(exited[i])]);
+                    if let Some((old, new)) = &rankings {
+                        let rank = |values: &[i128], v: i128| {
+                            Int(1 + (values.len() - values.partition_point(|&x| x <= v)) as i64)
+                        };
+                        row.extend([rank(old, totals[i]), rank(new, after[i])]);
+                    }
+                }
+                out(QueryOutput::Row(&row))?;
+            }
+        } else {
+            let mut names = [
+                "step",
+                "old_amount",
+                "delta",
+                "new_amount",
+                "affected_groups",
+            ]
+            .map(String::from)
+            .to_vec();
+            names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
+            out(QueryOutput::Headings(&names))?;
+            for (idx, &(id, d)) in path.edits.iter().enumerate() {
+                let item = &items[id];
+                let mut row = vec![
+                    Int(idx as i64 + 1),
+                    Int(item.old),
+                    wide(d),
+                    wide(i128::from(item.old) + d),
+                    Int(affected[id]),
+                ];
+                row.extend(item.key.clone());
+                out(QueryOutput::Row(&row))?;
+            }
+        }
+    }
+    Ok(())
+}
 fn contribution(v: i64, t: i64) -> i128 {
     if v >= t { v.into() } else { 0 }
 }
@@ -223,7 +383,11 @@ fn search(
     {
         return result;
     }
-    // Larger capacities first for ranking. For equality, settle the most
+    if leader.is_none()
+        && let Some(path) = pair_plan(&vars, &need)
+    {
+        return Ok(path);
+    } // Larger capacities first for ranking. For equality, settle the most
     // coupled rows first and force the last contributor to each group.
     vars.sort_by_key(|(_, lo, hi, g)| std::cmp::Reverse((g.len(), hi - lo)));
     let width = need.len();
@@ -388,6 +552,8 @@ pub(super) struct Linked {
     pub targets: BTreeMap<Value, i64>,
     pub leader: Option<Value>,
     pub report: bool,
+    rejoin: bool,
+    trace: bool,
     threshold: Option<Scalar>,
 }
 impl Linked {
@@ -418,7 +584,8 @@ impl Linked {
             Ok(v)
         };
         let (leader, lo, hi) = match name {
-            "SOLVE_GROUPS" | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS" => {
+            "TRACE_REJOIN" | "SOLVE_REJOIN" | "PROJECT_REJOIN" | "SOLVE_GROUPS"
+            | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS" => {
                 if args.len() < 4 || args.len() % 2 != 0 {
                     return Err("expected lower, upper, group, target pairs".into());
                 }
@@ -432,7 +599,11 @@ impl Linked {
                 }
                 (None, &args[0], &args[1])
             }
-            "SOLVE_LEAD_ONCE" | "PROJECT_LEAD_ONCE" => {
+            "TRACE_REJOIN_LEAD"
+            | "SOLVE_REJOIN_LEAD"
+            | "PROJECT_REJOIN_LEAD"
+            | "SOLVE_LEAD_ONCE"
+            | "PROJECT_LEAD_ONCE" => {
                 let [g, lo, hi] = args else {
                     return Err("expected group, lower, upper".into());
                 };
@@ -447,6 +618,8 @@ impl Linked {
             leader,
             targets,
             threshold,
+            trace: name.starts_with("TRACE"),
+            rejoin: name.contains("REJOIN"),
             report: name.starts_with("PROJECT"),
         }))
     }
@@ -456,9 +629,12 @@ impl Linked {
         fields: &[Field],
         source: Source,
         filter: Option<&Predicate>,
-        mut sink: Option<&mut OutputSink<'_>>,
+        sink: Option<&mut OutputSink<'_>>,
         limit: usize,
     ) -> Result<Stats> {
+        if self.rejoin {
+            return self.rejoin(store, fields, source, filter, sink);
+        }
         let primary = source.keys(store, self.amount, false, true)?;
         if self.amount == self.group || primary.contains(&self.amount) {
             return Err("cannot edit group or primary key".into());
@@ -574,60 +750,23 @@ impl Linked {
                 return Err("linked target verification failed".into());
             }
         }
-        if let Some(out) = &mut sink {
-            if self.report {
-                let mut names = [
-                    "group_key",
-                    "old_total",
-                    "delta",
-                    "new_total",
-                    "changed_rows",
-                ]
-                .map(String::from)
-                .to_vec();
-                if self.threshold.is_some() {
-                    names.extend(["entered".to_owned(), "exited".to_owned()]);
-                }
-                out(QueryOutput::Headings(&names))?;
-                for (key, &i) in &ids {
-                    let mut row = vec![
-                        key.clone(),
-                        wide(totals[i]),
-                        wide(after[i] - totals[i]),
-                        wide(after[i]),
-                        Int(touches[i]),
-                    ];
-                    if self.threshold.is_some() {
-                        row.extend([Int(entered[i]), Int(exited[i])]);
-                    }
-                    out(QueryOutput::Row(&row))?;
-                }
-            } else {
-                let mut names = [
-                    "step",
-                    "old_amount",
-                    "delta",
-                    "new_amount",
-                    "affected_groups",
-                ]
-                .map(String::from)
-                .to_vec();
-                names.extend(primary.iter().map(|&i| format!("key_{}", fields[i].name)));
-                out(QueryOutput::Headings(&names))?;
-                for (idx, &(id, d)) in path.edits.iter().enumerate() {
-                    let item = &items[id];
-                    let mut row = vec![
-                        Int(idx as i64 + 1),
-                        Int(item.old),
-                        wide(d),
-                        wide(i128::from(item.old) + d),
-                        Int(affected[id]),
-                    ];
-                    row.extend(item.key.clone());
-                    out(QueryOutput::Row(&row))?;
-                }
-            }
-        }
+        emit_plan(
+            sink,
+            self.report,
+            self.threshold.is_some(),
+            false,
+            fields,
+            &primary,
+            &ids,
+            &totals,
+            &after,
+            &touches,
+            &entered,
+            &exited,
+            &affected,
+            &items,
+            &path,
+        )?;
         Ok(Stats::operator(
             &format!(
                 "LinkedSolve pairs={pairs} sources={} spill_bytes={bytes}",

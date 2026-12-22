@@ -214,3 +214,16 @@ test('threshold migration counts entrants and exits without publishing edits', a
   assert.equal(r.lines.filter(s=>s==='ASSERT OK').length,4)
   assert.equal(r.files,undefined)
 })
+
+test('rejoin simulation traces departures, arrivals and new ranks', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('rejoin'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('rejoin-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('A\t4\t7\t11\t1\t1\t0\t2\t1'))
+  assert.ok(r.lines.includes('1\tA\tENTER\t0\t7\t7\t1'))
+  assert.ok(r.lines.includes('1\tB\tEXIT\t5\t0\t-5\t1'))
+  assert.equal(r.files,undefined)
+})
