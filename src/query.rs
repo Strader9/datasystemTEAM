@@ -775,6 +775,23 @@ pub fn execute(
     let mut fields = Vec::new();
     let table = bind_table(store, &source.relation, &mut fields)?;
     let mut inputs = vec![(table.clone(), fields.len())];
+    // A mandatory cross-table comparison drives the join. Other ON
+    // conjuncts may be applied after joining only in an all-inner tree.
+    fn anchor(p: &Predicate, boundary: usize) -> Option<(usize, BinaryOperator, usize)> {
+        match p {
+            Predicate::And(a, b) => match (anchor(a, boundary), anchor(b, boundary)) {
+                (_, Some(t)) if t.1 == BinaryOperator::Eq => Some(t),
+                (x, y) => x.or(y),
+            },
+            Predicate::Compare(Scalar::Column(a), op, Scalar::Column(b))
+                if (*a < boundary) != (*b < boundary) =>
+            {
+                Some((*a, op.clone(), *b))
+            }
+            _ => None,
+        }
+    }
+    let mut residuals = vec![];
     let mut edges = Vec::new();
     for join in &source.joins {
         let (constraint, keep_left, keep_right) = match &join.join_operator {
@@ -784,16 +801,18 @@ pub fn execute(
             JoinOperator::FullOuter(c) => (c, true, true),
             _ => return Err("unsupported join type".into()),
         };
-        let JoinConstraint::On(Expr::BinaryOp { left, op, right }) = constraint else {
+        let JoinConstraint::On(on) = constraint else {
             return Err("JOIN requires a column comparison".into());
         };
         let boundary = fields.len();
         let right_table = bind_table(store, &join.relation, &mut fields)?;
-        let (Scalar::Column(left), Scalar::Column(right)) =
-            (bind(left, &fields)?, bind(right, &fields)?)
-        else {
-            return Err("JOIN expects one column from each side".into());
-        };
+        let predicate = Predicate::bind(on, &fields)?;
+        let (left, operator, right) =
+            anchor(&predicate, boundary).ok_or("JOIN expects one column from each side")?;
+        if matches!(predicate, Predicate::And(..)) {
+            residuals.push(predicate)
+        }
+        let op = &operator;
         use BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
         let op = match op {
             Lt if left > right => Gt,
@@ -819,11 +838,20 @@ pub fn execute(
             keep_right,
         });
     }
-    let filter = select
+    let mut filter = select
         .selection
         .as_ref()
         .map(|expr| bind_where(expr, &fields, store, use_indexes))
         .transpose()?;
+    if !residuals.is_empty() && edges.iter().any(|e| e.keep_left || e.keep_right) {
+        return Err("compound ON requires inner joins".into());
+    }
+    for p in residuals {
+        filter = Some(match filter {
+            Some(f) => Predicate::And(Box::new(p), Box::new(f)),
+            None => p,
+        })
+    }
     if let [SelectItem::UnnamedExpr(Expr::Function(f))] = select.projection.as_slice()
         && matches!(
             f.name.to_string().to_ascii_uppercase().as_str(),
@@ -845,6 +873,9 @@ pub fn execute(
                 | "PROJECT_THRESHOLDS"
                 | "TRACE_REJOIN"
                 | "TRACE_REJOIN_LEAD"
+                | "TRACE_REJOIN_RANK"
+                | "SOLVE_REJOIN_RANK"
+                | "PROJECT_REJOIN_RANK"
                 | "SOLVE_REJOIN"
                 | "PROJECT_REJOIN"
                 | "SOLVE_REJOIN_LEAD"

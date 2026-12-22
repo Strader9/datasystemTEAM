@@ -553,6 +553,7 @@ pub(super) struct Linked {
     pub leader: Option<Value>,
     pub report: bool,
     rejoin: bool,
+    rank: Option<usize>,
     trace: bool,
     threshold: Option<Scalar>,
 }
@@ -583,7 +584,18 @@ impl Linked {
             }
             Ok(v)
         };
+        let mut rank = None;
         let (leader, lo, hi) = match name {
+            "TRACE_REJOIN_RANK" | "SOLVE_REJOIN_RANK" | "PROJECT_REJOIN_RANK" => {
+                let [g, n, lo, hi] = args else {
+                    return Err("expected group, target rank, lower, upper".into());
+                };
+                rank = Some(
+                    usize::try_from(integer(&literal(expression(n)?)?)?)
+                        .map_err(|_| "invalid rank")?,
+                );
+                (Some(key(g)?), lo, hi)
+            }
             "TRACE_REJOIN" | "SOLVE_REJOIN" | "PROJECT_REJOIN" | "SOLVE_GROUPS"
             | "PROJECT_GROUPS" | "SOLVE_THRESHOLDS" | "PROJECT_THRESHOLDS" => {
                 if args.len() < 4 || args.len() % 2 != 0 {
@@ -619,6 +631,7 @@ impl Linked {
             targets,
             threshold,
             trace: name.starts_with("TRACE"),
+            rank,
             rejoin: name.contains("REJOIN"),
             report: name.starts_with("PROJECT"),
         }))
