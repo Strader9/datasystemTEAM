@@ -44,7 +44,9 @@ jobs:
       - run: node --test gui/platform.test.mjs gui/simulation.test.mjs gui/terminal.test.mjs
       - run: python scale/check-backup.py
       - if: runner.os == 'Linux'
-        run: node scale/check-concurrency.mjs 2
+        run: |
+          python3 scale/check-gateway.py
+          node scale/check-concurrency.mjs 2
       - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 90
         run: node scale/check-concurrency.mjs 100

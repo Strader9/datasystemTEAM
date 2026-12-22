@@ -326,7 +326,7 @@ impl Transaction {
     }
 }
 
-fn failpoint(name: &str) {
+pub(crate) fn failpoint(name: &str) {
     if std::env::var("DATASYSTEM_TEST_FAILPOINT").as_deref() == Ok(name) {
         std::process::exit(86);
     }

@@ -130,6 +130,10 @@ fn row_size(row: &[storage::Value], max: usize) -> Option<usize> {
 }
 
 pub(crate) fn run(directory: &Path, text: &str) -> Result<Json> {
+    authorized(directory, text, false)
+}
+
+pub(crate) fn authorized(directory: &Path, text: &str, read_only: bool) -> Result<Json> {
     let mut req: Request = serde_json::from_str(text)?;
     let _guard = platform::constrain(req.compact);
     let hash = identity(&req.sql, &req.params)?;
@@ -143,6 +147,9 @@ pub(crate) fn run(directory: &Path, text: &str) -> Result<Json> {
     }
     let stmt = bind(&req.sql, req.params)?;
     let Statement::Query(q) = stmt else {
+        if read_only {
+            return Err("42501: reader requires a query".into());
+        }
         if req.generation.is_some()
             || req.offset != 0
             || req.limit.is_some()

@@ -155,6 +155,7 @@ pub(super) fn solve(
         })?;
         layer += 1;
         save(path, layer, next)?;
+        crate::storage::failpoint("after_solver_checkpoint");
         states = load(path, dims.len())?.1;
     }
     let mut local = BTreeMap::new();

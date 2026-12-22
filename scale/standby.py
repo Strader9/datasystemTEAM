@@ -25,7 +25,7 @@ def sync_dir(path):
             os.close(fd)
 
 
-def publish(source, archive):
+def publish(source, archive, execute=run):
     if archive.resolve().is_relative_to(source.resolve()):
         raise ValueError("archive inside database")
     archive.mkdir(mode=0o700, exist_ok=True)
@@ -35,9 +35,9 @@ def publish(source, archive):
         slot = uuid.uuid4().hex
         dest = archive / slot
         started = time.time_ns()
-        run("--backup", source, dest)
+        execute("--backup", source, dest)
         db = dest / "db"
-        run("--verify", db)
+        execute("--verify", db)
         record = dict(slot=slot, generation=(db / "current-generation").read_text(),
                       started_ns=started, verified_ns=time.time_ns())
         with (dest / "receipt.json").open("x", encoding="utf8") as f:

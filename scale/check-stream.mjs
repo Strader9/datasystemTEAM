@@ -96,6 +96,10 @@ try{
   }
   enumerate(0,0,0,0)
   const fresh=verify('fresh',0)
+  dir=join(root,'crashed')
+  const crash=run({DATASYSTEM_TEST_FAILPOINT:'after_solver_checkpoint'})
+  assert.equal(crash.status,86,crash.stderr)
+  assert.deepEqual(verify('after-crash',1).edits,fresh.edits)
   dir=join(root,'state')
   const stopped=run({DATASYSTEM_SOLVER_STEPS:'5'})
   assert.notEqual(stopped.status,0)

@@ -149,8 +149,12 @@ pub(crate) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
     unreachable!()
 }
 
-fn copy_pages(path: &Path, mut dest: impl Write) -> Result<Image> {
-    let mut input = std::io::BufReader::new(File::open(path)?);
+fn copy_pages(path: &Path, dest: impl Write) -> Result<Image> {
+    copy_open(File::open(path)?, dest)
+}
+
+fn copy_open(file: File, mut dest: impl Write) -> Result<Image> {
+    let mut input = std::io::BufReader::new(file);
     let meta = input.get_ref().metadata()?;
     let mut left = meta.len();
     let mut buf = [0u8; PAGE_SIZE];
@@ -233,6 +237,10 @@ pub(super) fn publish(base: &Path, [primary, mirror]: [NamedTempFile; 2]) -> Res
         replace(mirror, &base.join("commit.mirror"))?;
         require_wal(base)?;
         sync_directory(base)?;
+        #[cfg(unix)]
+        if let Some(parent) = base.canonicalize()?.parent() {
+            sync_directory(parent)?;
+        }
         Ok(())
     };
     finish().map_err(|e| format!("commit outcome uncertain, reopen database: {e}").into())
@@ -356,6 +364,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
             replace(tmp, &dest)?;
         }
         sync_directory(&redo)?;
+        failpoint("after_redo_repair");
     }
     let count = repairs.len();
     for (tmp, dest) in repairs {
@@ -501,14 +510,14 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         .tempdir_in(target)?;
     let tmp = staging.path();
     // Pin immutable images under the same lifetime lock as SQL snapshots.
-    // A filesystem without hard links retains the original locked copy path.
+    // Without links, open handles keep unlinked immutable files readable.
     let snapshots = open_lock(&base.join("snapshots.lock"))?;
     snapshots.lock_shared()?;
     let pin = tempfile::Builder::new()
         .prefix(".snapshot-")
         .tempdir_in(&base)?;
     File::create_new(pin.path().join(".reader-snapshot"))?;
-    let mut publication = Some(lock);
+    let mut handles = BTreeMap::new();
     let mut source = base.as_path();
     let link = || -> std::io::Result<()> {
         for root in [
@@ -525,15 +534,25 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         }
         Ok(())
     };
-    if link().is_ok() {
+    let fault = std::env::var("DATASYSTEM_TEST_FAILPOINT").unwrap_or_default();
+    if fault != "pause_handle_backup" && link().is_ok() {
         source = pin.path();
-        drop(publication.take());
-        if std::env::var("DATASYSTEM_TEST_FAILPOINT").as_deref() == Ok("pause_pinned_backup") {
-            eprintln!("PINNED");
-            std::io::stdin().read_exact(&mut [0])?;
-        }
     } else {
-        eprintln!("backup: hard links unavailable, holding publication lock during copy");
+        for root in [base.join(&m.generation), dir(&base, &m.generation)] {
+            for name in m.files.keys() {
+                let path = root.join(name);
+                let file = File::open(&path)?;
+                handles.insert(path, file);
+            }
+        }
+    }
+    drop(lock);
+    if matches!(
+        fault.as_str(),
+        "pause_pinned_backup" | "pause_handle_backup"
+    ) {
+        eprintln!("PINNED");
+        std::io::stdin().read_exact(&mut [0])?;
     }
     for root in [
         PathBuf::from(&m.generation),
@@ -544,7 +563,11 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         for (name, img) in &m.files {
             let src = source.join(&root).join(name);
             let file = File::create_new(out.join(name))?;
-            let check = copy_pages(&src, std::io::BufWriter::new(&file))?;
+            let input = match handles.remove(&src) {
+                Some(handle) => handle,
+                None => File::open(&src)?,
+            };
+            let check = copy_open(input, std::io::BufWriter::new(&file))?;
             if check.len != img.len || check.pages != img.pages {
                 return Err(format!("WAL checksum mismatch: {}", src.display()).into());
             }
@@ -556,7 +579,6 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         }
         sync_directory(&out)?;
     }
-    drop(publication);
     drop(pin);
     drop(snapshots);
     require_wal(tmp)?;

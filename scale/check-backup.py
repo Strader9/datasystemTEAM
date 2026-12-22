@@ -44,6 +44,23 @@ with tempfile.TemporaryDirectory() as tmp:
             assert a + b == 100 and 1 <= a <= 13
         writer.result()
     assert run(db, sql=read) == "a\tb\n13\t87"
+    handles = root / "handles"
+    with subprocess.Popen([exe, "--backup", db, handles], stdin=subprocess.PIPE,
+                          stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": "pause_handle_backup"}) as proc:
+        try:
+            assert proc.stderr.readline().strip() == b"PINNED"
+            run(db, sql=update)
+            assert run(db, sql=read) == "a\tb\n14\t86"
+            run(db, sql="UPDATE t SET a=a-1,b=b+1 WHERE id=1;")
+            assert proc.poll() is None
+            proc.communicate(b"x", timeout=20)
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert run(handles / "db", sql=read) == "a\tb\n13\t87"
+    run("--verify", handles / "db")
     pinned = root / "pinned"
     with subprocess.Popen([exe, "--backup", db, pinned], stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -74,6 +91,8 @@ with tempfile.TemporaryDirectory() as tmp:
         bad = root / ("bad-" + folder.name)
         run("--backup", restored, bad, code=1)
         assert not (bad / "db").exists()
+        if folder == redo:
+            run("--recover", restored, code=86, fault="after_redo_repair")
         run("--recover", restored)
         run("--verify", restored)
         assert path.read_bytes() == original
