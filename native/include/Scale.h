@@ -13,6 +13,8 @@ char *scale_batch(const char *directory, const char *sql);
 char *scale_page(const char *directory, const char *sql, uint64_t offset, uint32_t limit);
 /* JSON object with sql, params and optional paging controls. */
 char *scale_request(const char *directory, const char *request_json);
+/* probe=1 tests the existing directory using temporary files. */
+char *scale_capabilities(const char *directory, uint8_t probe);
 void scale_free(char *response);
 #ifdef __cplusplus
 }

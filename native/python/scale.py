@@ -22,6 +22,9 @@ class Database:
         if "\0" in text:
             raise ValueError("NUL in SQL text")
         ptr = fn(self._directory, text.encode("utf-8"))
+        return self._decode(ptr)
+
+    def _decode(self, ptr):
         if not ptr:
             raise ScaleError("empty native response")
         try:
@@ -38,11 +41,18 @@ class Database:
     def batch(self, sql):
         return self._invoke(self._lib.scale_batch, sql)
 
-    def request(self, sql, params=(), *, offset=0, limit=None, row_bytes=None, generation=None):
+    def request(self, sql, params=(), *, offset=0, limit=None, row_bytes=None, generation=None,
+                cursor=None, compact=False):
         payload = dict(sql=sql, params=list(params), offset=offset,
-                       limit=limit, row_bytes=row_bytes, generation=generation)
+                       limit=limit, row_bytes=row_bytes, generation=generation, cursor=cursor, compact=compact)
         return self._invoke(self._lib.scale_request,
                             json.dumps(payload, allow_nan=False, ensure_ascii=False))
+
+    def capabilities(self, probe=False):
+        fn = self._lib.scale_capabilities
+        fn.argtypes = [c.c_char_p, c.c_uint8]
+        fn.restype = c.c_void_p
+        return self._decode(fn(self._directory, int(bool(probe))))
 
     def pages(self, sql, params=(), *, checkpoint=None, **options):
         """Yield (page, next checkpoint). Persist after consuming each page."""
@@ -52,11 +62,13 @@ class Database:
         params = list(params)
         position = checkpoint or {}
         while True:
+            if "cursor" in position:
+                position = {"cursor": position["cursor"]}
             page = self.request(sql, params, **options, **position)
             if "next_offset" not in page:
                 raise ScaleError("expected SELECT")
             pos = page["next_offset"]
-            position = None if pos is None else dict(offset=pos, generation=page["generation"])
+            position = None if pos is None else dict(offset=pos, generation=page["generation"], cursor=page["cursor"])
             yield page, position
             if position is None:
                 break

@@ -88,7 +88,7 @@ let first = try db.page("SELECT * FROM items ORDER BY id", offset: 0, limit: 50)
 
 查询返回 columns、rows、total、generation、next_offset 和 row_bytes。行预算按每一行 JSON 数组的 UTF-8 长度相加，不包括列名、外层封装、行间分隔符和计算开销。limit 范围为 1 至 500，row_bytes 范围为 2 至 16777216。首行超出预算时报错。每页仍执行整个查询以获得 total。
 
-处理完一页后，保存 generation 与 next_offset。下次使用同一数据库、SQL、参数和稳定唯一的排序，将上页的 next_offset 作为 offset 并传回 generation。next_offset 为 null 表示完成。数据库版本变化会返回 40001，需重新读取。版本只校验数据库变更，不能校验调用者是否换了查询。此机制不保留活动事务，也不会重放写入。
+处理完一页后，保存 generation 与 next_offset。下次使用同一数据库、SQL、参数和稳定唯一的排序，将上页的 next_offset 作为 offset 并传回 generation。next_offset 为 null 表示完成。数据库版本变化会返回 40001，需重新读取。旧版 offset 与 generation 组合只校验数据库变更。新应用建议使用下文的 cursor。此机制不保留活动事务，也不会重放写入。
 
 - C 调用 `scale_request(directory, request_json)`，结果仍由 `scale_free` 释放。C++17 可用 [Scale.hpp](native/include/Scale.hpp) 的 `scale::Database::request`，它负责参数编码与释放，返回包含 ok 字段的 JSON 文本。
 - Swift 调用 `try db.request("SELECT name FROM items WHERE id=?", params: [1])`。分批读取时保存下一页偏移和数据库版本，应用恢复后传给 offset 和 generation。
@@ -108,7 +108,7 @@ for page, checkpoint in db.pages(sql, [0], limit=50):
 
 运行 `datasystem_team --capabilities` 获取操作系统、Linux 发行版 ID、处理器、位宽、字节序、并行度和资源配置。附加一个已有目录后程序在其中创建临时子目录，测试文件同步、独占锁冲突、硬链接和替换，再清理子目录。调用者需检查 filesystem 内的 error 和各项结果。一次探测不能证明断电持久性或分布式锁语义。
 
-32 位、iOS 和 Android 默认启用 compact。其他环境可设置 `DATASYSTEM_PROFILE=compact`，显式设置 standard 恢复标准阈值。各算子的独立环境变量优先。
+32 位、iOS、Android 和检测到小内存的 Linux 环境默认启用 compact。其他环境可设置 `DATASYSTEM_PROFILE=compact`，显式设置 standard 恢复标准阈值。各算子的独立环境变量优先。
 
 | 默认阈值 | standard | compact |
 | --- | ---: | ---: |
@@ -126,3 +126,65 @@ for page, checkpoint in db.pages(sql, [0], limit=50):
 [跨架构用例](scale/check-architectures.py) 在 Ubuntu x86-64 上按顺序运行原生和 QEMU 用户态程序，共用临时数据库。顺序为 x86-64、LoongArch64、ARMv7、PowerPC64、RISC-V 64、ARM64，再回到 x86-64。用例覆盖小端、PowerPC64 大端、32 位 ARM、中文路径、64 位整数、索引查询、事务回滚和恢复。各进程依次退出后再交接文件。可通过 QEMU_DIR 指定模拟器目录，构建参数见兼容性工作流的 interchange 任务。
 
 龙架构验证使用模拟 CPU 和 Ubuntu 文件系统。统信 UOS、银河麒麟、openEuler 等发行版需要分别验证部署环境，尤其是目标目录的写入、锁和替换能力。
+
+## Java、Kotlin、C# 与 Swift
+
+这些调用使用同一个原生动态库和 UTF-8 JSON 接口。构建调试用动态库可运行 `cargo rustc --locked --features embedded --lib --crate-type cdylib`。Windows 输出为 target/debug/datasystem_team.dll，Linux 为 libdatasystem_team.so，macOS 为 libdatasystem_team.dylib。调用者与动态库必须使用相同架构，库路径应由宿主应用控制。
+
+### JVM
+
+[Java 类](native/jvm/ScaleDatabase.java) 使用 JNA 和 Gson。依赖版本见 [Maven 测试配置](native/jvm/pom.xml)。将类放入 scale 包，构造时提供动态库绝对路径和数据库目录。execute 接受单条 SQL，batch 接受原子 DML 脚本，request 支持参数绑定，page 支持续读。参数可使用 String、Byte、Short、Integer 或 Long。64 位主键请用 getAsLong，避免转换为浮点数。
+
+```java
+ScaleDatabase db = new ScaleDatabase(library, directory);
+JsonObject p = db.page("SELECT id,name FROM items WHERE id>? ORDER BY id",
+                       null, 64, 262144, 0L);
+```
+
+[Kotlin 扩展](native/jvm/Pages.kt) 按需拉取页面。resume 取上次成功处理后保存的 nextCursor，首次传 null。接到 null 的下一页标记表示完成，宿主应单独记录完成状态。Android 上请在后台线程运行，并自行提供目标 ABI 的原生库及 JNA 运行时。当前验证使用桌面 JVM。
+
+```kotlin
+val db = ScaleDatabase(library, directory)
+val sql = "SELECT id,name FROM items WHERE id>? ORDER BY id"
+for (page in db.pages(sql, listOf(0L), resume = savedCursor)) {
+    consume(page.result)
+    saveProgress(page.nextCursor)
+}
+```
+
+### .NET
+
+[C# 接口](native/dotnet/ScaleDatabase.cs) 通过 P/Invoke 调用原生库，返回独立的 JsonElement。将库放在受信任的应用加载路径，或按 [调用示例](native/dotnet/Smoke.cs) 注册解析器。支持字符串和有符号整数参数。Execute 和 Batch 使用 SQL 文本，Request、Page 使用绑定参数。
+
+```csharp
+var db = new DataSystem.Scale.Database(directory);
+var page = db.Page("SELECT id,name FROM items WHERE id>? ORDER BY id",
+                   new object[] { 0L }, cursor: savedCursor);
+```
+
+[跨语言回归](native/check-managed.py) 使用独立进程，让 Java 写入，Kotlin 接续 Java，C# 接续 Kotlin。需要 JDK 17、含 Kotlin 编译器和依赖的 SCALE_JVM_CP 类路径、支持 --artifacts-path 的 .NET SDK 和 Python 3。参数为原生动态库路径，命令见兼容性工作流。
+
+### iOS 原生恢复
+
+Swift 的 consumePage 每次只交付一页。回调成功后才将下一页标记或完成状态原子写入指定文件，iOS 使用首次解锁后可访问的文件保护选项。调用者在应用进入后台前停止发起新页，恢复后用相同路径继续。每个作业要有独立的检查点文件，放在 App 私有可写目录，避免与数据库文件重叠。只允许一个消费者更新该文件。回调已完成而进度尚未发布时如进程退出，该页可能重放，处理逻辑应可重复执行。
+
+```swift
+let more = try db.consumePage("SELECT id,name FROM items ORDER BY id",
+                              checkpoint: progressURL, limit: 32) { rows in
+    try processRows(rows)
+}
+```
+
+使用 macOS、Xcode 和已安装的 iPhone 模拟器运行 `sh native/apple/test-simulator.sh`。脚本编译测试程序，检查回调中断、重开数据库、继续读取和已完成任务。当前 Windows 环境没有 Xcode，本地只完成了 iOS Rust 目标检查和脚本语法检查。
+
+## 续读和内存控制
+
+参数查询返回的 cursor 可直接传给下次请求。续读时保持 SQL、参数、数据库目录及确定性排序一致，可以调整每页大小。cursor 不与非零 offset 或 generation 同时使用。它校验 SQL、参数、位置和数据库版本，CRC 仅用于发现误用或损坏，不具有身份认证功能。版本变更返回 40001。原有 offset 和 generation 继续可用。
+
+单次请求可传 `"compact":true`，只影响当前线程的本次调用，结束后恢复原设置。先按 JSON 转义规则测量实际字节数，再复制能装入页内的数据。行预算不限制引擎执行、宿主对象、SQL 解析或进程总内存。
+
+Linux 首次检测时读取 /proc/meminfo 和 /sys/fs/cgroup/memory.max，采用可用的较小值作为 memory_hint_bytes。检测值不超过 512 MiB 时自动选择 compact，显式 DATASYSTEM_PROFILE 优先。此值在进程内缓存，不代表剩余内存。嵌套 cgroup 未必在这个路径公开真实上限。C 接口 scale_capabilities、Java 和 Swift 的 capabilities 及 .NET 的 Capabilities 可读取探测结果。
+
+[Linux 环境测试](scale/check-linux-profile.py) 用 QEMU 的路径前缀模拟 UOS、麒麟、openEuler、Deepin 和 openKylin 的 os-release 文件，以及 128 MiB 容器上限、物理内存边界及手动覆盖。它验证检测路径和低内存 SQL 行为，未启动这些发行版，也未施加物理内存硬限制。
+
+[Linux 受限内存测试](scale/check-linux-memory.py) 对每个 x86-64 musl 数据库子进程设置 128 MiB 虚拟地址空间上限，检查 compact 模式下 5 万行导入、索引、聚合、跨进程续读和恢复，并单独报告峰值常驻内存。

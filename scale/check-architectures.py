@@ -25,11 +25,13 @@ def check(root):
             raise RuntimeError((exe, args, p.stdout, p.stderr))
         return p.stdout.strip()
 
-    def request(sql, params):
+    def request(sql, params, **options):
         return json.loads(run("--request", db, sql=json.dumps(
-            {"sql": sql, "params": params}, ensure_ascii=False)))
+            {"sql": sql, "params": params, **options}, ensure_ascii=False)))
 
     expected = []
+    carry = None
+    ordered = "SELECT id,v FROM t ORDER BY id"
     for i, (arch, emulator, triple) in enumerate(TARGETS + TARGETS[:1]):
         base = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
         engine = str(base / triple / "debug" / "datasystem_team")
@@ -48,11 +50,17 @@ def check(root):
             assert request("SELECT id,v FROM t ORDER BY id", [])["rows"] == expected
             last = expected[-1]
             assert request("SELECT v FROM t WHERE id=?", [last[0]])["rows"] == [[last[1]]]
+        if carry is not None:
+            rest = request(ordered, [], cursor=carry, compact=True)
+            assert rest["rows"] == expected[1:] and rest["cursor"] is None
         row = [-9007199254740993 + i, "设备·" + arch + " ?'"]
         request("INSERT INTO t VALUES(?,?)", row)
         expected.append(row)
         run(db, sql="BEGIN; DELETE FROM t; ROLLBACK;")
         assert request("SELECT id,v FROM t ORDER BY id", [])["rows"] == expected
+        page = request(ordered, [], limit=1, compact=True)
+        carry = page["cursor"]
+        assert bool(carry) == (len(expected) > 1)
         print(arch, caps["profile"], len(expected), "rows OK", flush=True)
 
 

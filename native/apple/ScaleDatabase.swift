@@ -19,13 +19,54 @@ public struct ScaleDatabase {
 
     public func request(_ sql: String, params: [Any] = [], offset: UInt64 = 0,
                         limit: UInt32? = nil, rowBytes: UInt32? = nil,
-                        generation: String? = nil) throws -> [String: Any] {
+                        generation: String? = nil, cursor: String? = nil,
+                        compact: Bool = false) throws -> [String: Any] {
         var payload: [String: Any] = ["sql": sql, "params": params, "offset": offset]
         if let limit = limit { payload["limit"] = limit }
         if let rowBytes = rowBytes { payload["row_bytes"] = rowBytes }
         if let generation = generation { payload["generation"] = generation }
+        if let cursor = cursor { payload["cursor"] = cursor }
+        payload["compact"] = compact
         let data = try JSONSerialization.data(withJSONObject: payload)
         return try call(String(decoding: data, as: UTF8.self)) { scale_request($0, $1) }
+    }
+
+    public func capabilities(probe: Bool = false) throws -> [String: Any] {
+        try call("") { path, _ in scale_capabilities(path, probe ? 1 : 0) }
+    }
+
+    /// Consume one page on a background queue. A process interruption before
+    /// checkpoint publication may replay that page, so consume idempotently.
+    /// Use a distinct checkpoint URL per job, outside the database directory.
+    @discardableResult
+    public func consumePage(_ sql: String, params: [Any] = [], checkpoint: URL,
+                            limit: UInt32 = 64, rowBytes: UInt32 = 262144,
+                            consume: ([[Any]]) throws -> Void) throws -> Bool {
+        struct Progress: Codable {
+            let finished: Bool
+            let cursor: String?
+        }
+        guard checkpoint.isFileURL else { throw CocoaError(.fileWriteInvalidFileName) }
+        var cursor: String?
+        if FileManager.default.fileExists(atPath: checkpoint.path) {
+            let state = try JSONDecoder().decode(Progress.self, from: Data(contentsOf: checkpoint))
+            if state.finished { return false }
+            guard let saved = state.cursor else { throw CocoaError(.fileReadCorruptFile) }
+            cursor = saved
+        }
+        let page = try request(sql, params: params, limit: limit, rowBytes: rowBytes,
+                               cursor: cursor, compact: true)
+        guard let rows = page["rows"] as? [[Any]], let next = page["cursor"],
+              next is NSNull || next is String else { throw CocoaError(.fileReadCorruptFile) }
+        try consume(rows)
+        let progress = Progress(finished: next is NSNull, cursor: next as? String)
+        let data = try JSONEncoder().encode(progress)
+        #if os(iOS)
+        try data.write(to: checkpoint, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: checkpoint, options: .atomic)
+        #endif
+        return !progress.finished
     }
 
     public func batch(_ sql: String) throws -> [String: Any] {

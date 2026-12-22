@@ -23,6 +23,23 @@ jobs:
         with:
           python-version: '3.12'
       - run: python native/python/test_scale.py
+      - uses: actions/setup-java@v4
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Linux'
+        with:
+          dotnet-version: '10.0.x'
+      - if: runner.os == 'Linux'
+        run: |
+          mvn -q -f native/jvm/pom.xml dependency:build-classpath -Dmdep.outputFile="$PWD/target/jvm-cp.txt"
+          SCALE_JVM_CP="$(cat target/jvm-cp.txt)" python3 native/check-managed.py target/debug/libdatasystem_team.so
+      - if: runner.os == 'macOS'
+        run: |
+          swiftc -parse-as-library -I native/include -L target/debug -ldatasystem_team native/apple/ScaleDatabase.swift native/apple/Smoke.swift -o target/swift-smoke
+          DYLD_LIBRARY_PATH="$PWD/target/debug" target/swift-smoke
       - run: cargo build --locked --release
       - run: node --test gui/platform.test.mjs gui/simulation.test.mjs gui/terminal.test.mjs
       - run: node scale/check-stream.mjs 65536
@@ -41,6 +58,8 @@ jobs:
             cargo check --locked --lib --features embedded --target "$triple"
           done
           xcrun --sdk iphoneos swiftc -typecheck -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios15.0 -I native/include native/apple/ScaleDatabase.swift
+      - run: sh native/apple/test-simulator.sh
+        timeout-minutes: 15
       - run: rustup target add aarch64-linux-android
       - run: cargo check --locked --lib --features embedded --target aarch64-linux-android
   web:
@@ -84,3 +103,5 @@ jobs:
             RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes" cargo build --locked --target "$triple"
           done
       - run: python3 scale/check-architectures.py
+      - run: python3 scale/check-linux-profile.py
+      - run: python3 scale/check-linux-memory.py

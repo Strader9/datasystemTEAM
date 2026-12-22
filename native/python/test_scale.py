@@ -18,6 +18,12 @@ with TemporaryDirectory() as root:
     first, cursor = next(db.pages(sql, limit=2))
     assert first["rows"] == [[0, "数据'; -- ?"], [1, "数据'; -- ?"]]
     assert cursor["offset"] == 2
+    assert db.capabilities(probe=True)["request_api"] == 1
+    try:
+        next(db.pages("SELECT id FROM t", checkpoint=cursor))
+        raise AssertionError("accepted cursor for a different query")
+    except ScaleError:
+        pass
     del db
     db = Database(library, home)
     last, end = next(db.pages(sql, checkpoint=json.loads(json.dumps(cursor))))
@@ -34,4 +40,17 @@ with TemporaryDirectory() as root:
         raise AssertionError("accepted stale page")
     except ScaleError as exc:
         assert "40001" in str(exc)
-    print("Python FFI: bound SQL, restart and stale generation OK")
+    db.execute("CREATE TABLE wide(id INT, note TEXT)")
+    value = '中🌐"\\\n' * 25
+    for key in range(70):
+        db.request("INSERT INTO wide VALUES (?,?)", [key, value])
+    ordered = "SELECT id,note FROM wide ORDER BY id"
+    assert len(db.request(ordered, compact=True)["rows"]) == 64
+    seen = []
+    for page, _ in db.pages(ordered, compact=True, row_bytes=1024):
+        size = sum(len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode())
+                   for row in page["rows"])
+        assert 0 < size == page["row_bytes"] <= 1024
+        seen.extend(row[0] for row in page["rows"])
+    assert seen == list(range(70))
+    print("Python FFI: bound SQL, restart, stale generation and compact row budget OK")

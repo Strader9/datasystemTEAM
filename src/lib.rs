@@ -105,6 +105,19 @@ fn batch(directory: &Path, sql: &str) -> Result<Json> {
     Ok(json!({"statuses":statuses}))
 }
 
+/// Get the runtime profile. The optional filesystem probe runs inside the directory.
+///
+/// # Safety
+/// Same string ownership as scale_sql. Set probe to 0 for no I/O in the directory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scale_capabilities(directory: *const c_char, probe: u8) -> *mut c_char {
+    unsafe {
+        respond(directory, c"".as_ptr(), |dir, _| {
+            Ok(platform::capabilities((probe != 0).then_some(dir)))
+        })
+    }
+}
+
 /// Bind one SQL statement using a JSON request.
 ///
 /// # Safety
@@ -180,7 +193,11 @@ unsafe fn respond(
         run(Path::new(directory), sql)
     });
     let response = match result {
-        Ok(Ok(v)) => json!({"ok":true,"result":v}),
+        Ok(Ok(v)) => {
+            let mut out = json!({"ok":true});
+            out["result"] = v;
+            out
+        }
         Ok(Err(e)) => json!({"ok":false,"error":e.to_string()}),
         Err(_) => {
             json!({"ok":false,"error":"internal error; verify database state before retrying"})
