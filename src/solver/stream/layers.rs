@@ -26,7 +26,8 @@ fn save(path: &FsPath, layer: usize, states: Frontier) -> Result<()> {
     tmp.rewind()?;
     tmp.write_all(&crc.finalize().to_le_bytes())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    crate::storage::wal::replace(tmp, path)?;
+    crate::storage::sync_directory(path.parent().unwrap())?;
     Ok(())
 }
 fn load(path: &FsPath, width: usize) -> Result<(usize, Frontier)> {

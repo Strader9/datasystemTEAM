@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import standby
 from concurrent.futures import ThreadPoolExecutor
 
 exe = Path("target/release") / ("datasystem_team.exe" if os.name == "nt" else "datasystem_team")
@@ -43,6 +44,21 @@ with tempfile.TemporaryDirectory() as tmp:
             assert a + b == 100 and 1 <= a <= 13
         writer.result()
     assert run(db, sql=read) == "a\tb\n13\t87"
+    pinned = root / "pinned"
+    with subprocess.Popen([exe, "--backup", db, pinned], stdin=subprocess.PIPE,
+                          stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": "pause_pinned_backup"}) as proc:
+        try:
+            assert proc.stderr.readline().strip() == b"PINNED"
+            run(db, sql=update)
+            assert run(db, sql=read) == "a\tb\n14\t86"
+            assert proc.poll() is None
+            proc.communicate(b"x", timeout=20)
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert run(pinned / "db", sql=read) == "a\tb\n13\t87"
     restored = root / "0" / "db"
     before = run(restored, sql=read)
     gen = (restored / "current-generation").read_text()
@@ -65,4 +81,32 @@ with tempfile.TemporaryDirectory() as tmp:
     (live / "unexpected.rows").write_bytes(b"extra")
     run("--verify", restored, code=1)
     run("--verify", db)
+    # Simulate metadata loss on a disposable replica, including the root pointer.
+    lost = pinned / "db"
+    for name in ("commit.wal", "commit.mirror", "current-generation"):
+        (lost / name).unlink()
+    run(lost, sql=read, code=1)
+    run(lost, sql=update, code=1)
+    assert not (lost / "commit.wal").exists()
+    archive = root / "archive"
+    first = standby.publish(db, archive)
+    assert run(standby.check(archive), sql=read) == "a\tb\n14\t86"
+    try:
+        standby.publish(lost, archive)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("invalid source published")
+    assert standby.check(archive).parent.name == first["slot"]
+    run(db, sql=update)
+    standby.publish(db, archive)
+    assert run(standby.check(archive), sql=read) == "a\tb\n15\t85"
+    assert run(archive / first["slot"] / "db", sql=read) == "a\tb\n14\t86"
+    (archive / "CURRENT").write_text("../live")
+    try:
+        standby.check(archive)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsafe pointer accepted")
     print("Backup publication, crash recovery, concurrent snapshots and corruption checks OK")

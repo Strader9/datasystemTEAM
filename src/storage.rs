@@ -112,6 +112,7 @@ impl Transaction {
             for attempt in 0..attempts {
                 let tx = Self::optimistic(base)?;
                 let result = apply(&tx.store)?;
+                tx.store.compact_hot_tables()?;
                 if tx.try_commit()? {
                     return Ok(result);
                 }
@@ -120,6 +121,7 @@ impl Transaction {
         }
         let tx = Self::begin(base)?;
         let result = apply(&tx.store)?;
+        tx.store.compact_hot_tables()?;
         tx.commit()?;
         Ok(result)
     }
@@ -331,12 +333,12 @@ fn failpoint(name: &str) {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -489,6 +491,18 @@ impl Store {
         }
         tables.sort_unstable();
         Ok(tables)
+    }
+
+    // Bound small-table snapshot fanout without rewriting bulk tables on a
+    // foreground write. Only called for staged, self-contained DML.
+    fn compact_hot_tables(&self) -> Result<()> {
+        let touched = self.writes.borrow().clone();
+        for table in touched {
+            if self.needs_compaction(&table, 32)? && self.page_count(&table)? <= 256 {
+                self.compact(&table)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn needs_compaction(&self, table: &str, threshold: usize) -> Result<bool> {
@@ -1349,6 +1363,34 @@ mod tests {
             Store::open(path, true)?.scan("t", BTreeMap::new())?.rows,
             vec![vec![Value::Int(1)], vec![Value::Int(3)]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn autocommit_packs_small_indexed_tables_without_changing_snapshots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let tx = Transaction::begin(path)?;
+        tx.store.create(
+            "t",
+            &[Column {
+                name: "id".into(),
+                kind: Kind::Int,
+            }],
+        )?;
+        for id in 0..31 {
+            tx.store.insert("t", &[vec![Value::Int(id)]])?;
+        }
+        tx.store.create_index("t", "id")?;
+        tx.commit()?;
+        let old = Store::open(path, true)?;
+        Transaction::autocommit(path, |store| store.insert("t", &[vec![Value::Int(31)]]))?;
+        let new = Store::open(path, true)?;
+        assert_eq!(old.page_count("t")?, 31);
+        assert_eq!(old.scan("t", BTreeMap::new())?.rows.len(), 31);
+        assert_eq!(new.page_count("t")?, 1);
+        assert_eq!(new.scan("t", BTreeMap::new())?.rows.len(), 32);
+        assert!(!new.needs_compaction("t", 1)?);
         Ok(())
     }
 

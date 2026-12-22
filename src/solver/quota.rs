@@ -97,6 +97,7 @@ fn partition(data: &[u8], start: u64, k: usize, dir: &Path) -> Result<(Vec<Pick>
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)?;
+    crate::storage::sync_directory(dir)?;
     Ok((picks, false))
 }
 

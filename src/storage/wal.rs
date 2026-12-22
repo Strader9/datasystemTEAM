@@ -38,6 +38,7 @@ fn load(base: &Path) -> Result<Option<Log>> {
 // The primary rename commits. A mirror from an older generation must
 // never roll back an acknowledged pointer when the primary is unreadable.
 fn inspect(base: &Path) -> Result<Option<(Log, Vec<u8>, bool)>> {
+    let required = base.join(".wal-required").try_exists()?;
     let primary = read_manifest(base, "commit.wal")?;
     let mirror = read_manifest(base, "commit.mirror")?;
     let present = primary.is_some();
@@ -59,7 +60,18 @@ fn inspect(base: &Path) -> Result<Option<(Log, Vec<u8>, bool)>> {
     if present {
         return Err("invalid commit WAL checksum".into());
     }
+    if required {
+        return Err("both commit manifests missing; restore a verified backup".into());
+    }
     Ok(None)
+}
+
+fn require_wal(base: &Path) -> Result<()> {
+    let marker = base.join(".wal-required");
+    if !marker.try_exists()? {
+        File::create_new(marker)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn decode(b: &[u8]) -> Result<Log> {
@@ -99,12 +111,12 @@ fn decode(b: &[u8]) -> Result<Log> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
+pub(crate) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
     tmp.persist(path)?;
     Ok(())
 }
 #[cfg(windows)]
-pub(super) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
+pub(crate) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -219,6 +231,7 @@ pub(super) fn publish(base: &Path, [primary, mirror]: [NamedTempFile; 2]) -> Res
         sync_directory(base)?;
         failpoint("after_primary");
         replace(mirror, &base.join("commit.mirror"))?;
+        require_wal(base)?;
         sync_directory(base)?;
         Ok(())
     };
@@ -358,6 +371,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
             }
         }
     }
+    require_wal(base)?;
     let mut ptr = NamedTempFile::new_in(base)?;
     ptr.write_all(m.generation.as_bytes())?;
     ptr.as_file().sync_all()?;
@@ -486,6 +500,41 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         .prefix(".partial-")
         .tempdir_in(target)?;
     let tmp = staging.path();
+    // Pin immutable images under the same lifetime lock as SQL snapshots.
+    // A filesystem without hard links retains the original locked copy path.
+    let snapshots = open_lock(&base.join("snapshots.lock"))?;
+    snapshots.lock_shared()?;
+    let pin = tempfile::Builder::new()
+        .prefix(".snapshot-")
+        .tempdir_in(&base)?;
+    File::create_new(pin.path().join(".reader-snapshot"))?;
+    let mut publication = Some(lock);
+    let mut source = base.as_path();
+    let link = || -> std::io::Result<()> {
+        for root in [
+            PathBuf::from(&m.generation),
+            dir(Path::new(""), &m.generation),
+        ] {
+            fs::create_dir(pin.path().join(&root))?;
+            for name in m.files.keys() {
+                fs::hard_link(
+                    base.join(&root).join(name),
+                    pin.path().join(&root).join(name),
+                )?;
+            }
+        }
+        Ok(())
+    };
+    if link().is_ok() {
+        source = pin.path();
+        drop(publication.take());
+        if std::env::var("DATASYSTEM_TEST_FAILPOINT").as_deref() == Ok("pause_pinned_backup") {
+            eprintln!("PINNED");
+            std::io::stdin().read_exact(&mut [0])?;
+        }
+    } else {
+        eprintln!("backup: hard links unavailable, holding publication lock during copy");
+    }
     for root in [
         PathBuf::from(&m.generation),
         dir(Path::new(""), &m.generation),
@@ -493,7 +542,7 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         let out = tmp.join(&root);
         fs::create_dir(&out)?;
         for (name, img) in &m.files {
-            let src = base.join(&root).join(name);
+            let src = source.join(&root).join(name);
             let file = File::create_new(out.join(name))?;
             let check = copy_pages(&src, std::io::BufWriter::new(&file))?;
             if check.len != img.len || check.pages != img.pages {
@@ -507,7 +556,10 @@ pub fn backup(base: &Path, target: &Path) -> Result<usize> {
         }
         sync_directory(&out)?;
     }
-    drop(lock);
+    drop(publication);
+    drop(pin);
+    drop(snapshots);
+    require_wal(tmp)?;
     for name in ["commit.wal", "commit.mirror"] {
         replace(synced(tmp, &bytes)?, &tmp.join(name))?;
     }

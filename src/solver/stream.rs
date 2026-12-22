@@ -177,6 +177,7 @@ fn install(mut tmp: NamedTempFile, dir: &FsPath) -> Result<File> {
             }
         }
         tmp.persist_noclobber(&path)?;
+        crate::storage::sync_directory(dir)?;
     } else {
         tmp.rewind()?;
         let mut old = File::open(&path)?;
