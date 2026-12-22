@@ -175,10 +175,19 @@ fn complementary_torn_pages_rebuild_both_files() {
     let bytes = fs::read(&live).unwrap();
     let mut damaged = bytes.clone();
     damaged[42] ^= 7;
-    fs::write(&live, damaged).unwrap();
+    fs::write(&live, &damaged).unwrap();
     fs::write(&redo, &bytes[..4096]).unwrap();
     fs::remove_file(db.join("current-generation")).unwrap();
     let engine = env!("CARGO_BIN_EXE_datasystem_team");
+    let interrupted = std::process::Command::new(engine)
+        .arg("--recover")
+        .arg(&db)
+        .env("DATASYSTEM_TEST_FAILPOINT", "after_repair_sync")
+        .status()
+        .unwrap();
+    assert_eq!(interrupted.code(), Some(86));
+    assert_eq!(fs::read(&live).unwrap(), damaged);
+    assert_eq!(fs::read(&redo).unwrap(), &bytes[..4096]);
     let status = std::process::Command::new(engine)
         .arg("--recover")
         .arg(&db)

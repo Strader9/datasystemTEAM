@@ -62,4 +62,17 @@ with tempfile.TemporaryDirectory() as tmp:
         scoped({**request, **extra}, False)
     grant["where"]["job"] = "unknown"
     scoped(request, False)
+    policy["update"] = {"calls": {"key": "rid", "columns": ["duration", "job"],
+                                  "where": {"job": "housemaid"}}}
+    write = {"table": "calls", "key": 1, "changes": {"duration": 262}}
+    before = (db / "commit.wal").read_bytes()
+    scoped({**write, "key": 2}, False)
+    scoped({**write, "changes": {"job": "admin."}}, False)
+    scoped({**write, "changes": {"campaign": 0}}, False)
+    policy["update"]["calls"]["key"] = "channel"
+    scoped({**write, "key": "telephone"}, False)
+    assert before == (db / "commit.wal").read_bytes()
+    policy["update"]["calls"]["key"] = "rid"
+    assert scoped(write)["status"] == "UPDATE 1"
+    assert subprocess.check_output([engine, db], input=b"SELECT duration FROM calls WHERE rid=1;").splitlines()[-1] == b"262"
     print("Bank Marketing: 41188 records,", len(counts), "groups,", n, "authorized rows, denials OK")

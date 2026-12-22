@@ -18,7 +18,19 @@ with tempfile.TemporaryDirectory() as temp:
     sockets = [socket.socket() for _ in range(6)]
     for sock in sockets:
         sock.bind(("127.0.0.1", 0))
-    urls = ["http://127.0.0.1:" + str(s.getsockname()[1]) for s in sockets]
+    # Ephemeral test credentials for client and peer TLS on loopback only.
+    ca, key, cert = root / "ca.pem", root / "node.key", root / "node.pem"
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, stderr=subprocess.PIPE)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
+            "/CN=Scale Test CA", "-keyout", root / "ca.key", "-out", ca,
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=scale-test",
+            "-keyout", key, "-out", root / "node.csr")
+    (root / "ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n")
+    openssl("x509", "-req", "-in", root / "node.csr", "-CA", ca, "-CAkey", root / "ca.key",
+            "-CAcreateserial", "-days", "1", "-out", cert, "-extfile", root / "ext")
+    urls = ["https://127.0.0.1:" + str(s.getsockname()[1]) for s in sockets]
     for sock in sockets:
         sock.close()
     members = ",".join(f"n{i}={urls[i+3]}" for i in range(3))
@@ -26,10 +38,12 @@ with tempfile.TemporaryDirectory() as temp:
     try:
         for i in range(3):
             procs.append(subprocess.Popen([etcd, "--name", f"n{i}", "--data-dir", root / str(i),
-                "--initial-cluster", members, "--listen-client-urls", urls[i],
+                "--trusted-ca-file", ca, "--cert-file", cert, "--key-file", key, "--client-cert-auth",
+                "--peer-trusted-ca-file", ca, "--peer-cert-file", cert, "--peer-key-file", key,
+                "--peer-client-cert-auth", "--initial-cluster", members, "--listen-client-urls", urls[i],
                 "--advertise-client-urls", urls[i], "--listen-peer-urls", urls[i+3],
                 "--initial-advertise-peer-urls", urls[i+3], "--log-level", "error"]))
-        cfg = dict(name="test", servers=urls[:3], ttl=10)
+        cfg = dict(name="test", servers=urls[:3], ttl=10, ca=str(ca), cert=str(cert), key=str(key))
         a, b = Cluster(cfg, engine), Cluster(cfg, engine)
         for _ in range(100):
             try:
@@ -48,7 +62,7 @@ with tempfile.TemporaryDirectory() as temp:
             raise AssertionError("duplicate member accepted")
         if len(sys.argv) > 3:
             from real_cluster import exercise
-            exercise(engine, root, urls[:3], Path(sys.argv[3]))
+            exercise(engine, root, cfg, Path(sys.argv[3]))
             cfg["name"] = "following"
             a = Cluster(cfg, engine)
             b = Cluster(cfg, engine)
@@ -60,7 +74,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert a.acquire(True)
         a.publish(db)
         baseline = root / "baseline"
-        b.restore(baseline, b.get("head"))
+        first, revision = b.latest()
+        b.restore(baseline, first)
         sql(db, "INSERT INTO t VALUES(2);")
         a.publish(db)
         total = sum(map(len, json.loads(a.head)["pages"].values()))
@@ -75,8 +90,11 @@ with tempfile.TemporaryDirectory() as temp:
             pass
         else:
             raise AssertionError("skipped missing WAL link")
+        # The write predates watch creation. Revision replay must still wake us.
+        assert b.wait_change(revision) == "commit"
         assert b.next_commit(a.head) == a.head
         b.restore(other, b.next_commit(b.get("head")), baseline)
+        assert b.linked > 0
         assert sql(other, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n"
         procs[0].terminate()
         procs[0].wait()

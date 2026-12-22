@@ -1,6 +1,7 @@
 """Experimental small-database replication via etcd v3. Only private workspaces may be edited."""
 import base64
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
@@ -76,6 +77,39 @@ class Cluster:
         if len(clusters) != 1 or len(members) < 3 or len(members) != len(original):
             raise ValueError("expected at least three distinct members of one cluster")
         return {"cluster": clusters.pop(), "members": sorted(members)}
+
+    def latest(self):
+        # Pair a linearizable snapshot with its revision to cover the gap
+        # between reading the head and opening the notification stream.
+        reply = self.call("kv/range", {"key": self.key("head")})
+        rows = reply.get("kvs", [])
+        return (base64.b64decode(rows[0]["value"]) if rows else None,
+                int(reply["header"]["revision"]))
+
+    def wait_change(self, revision):
+        start, leader = self.key("head"), self.key("leader")
+        body = {"create_request": {"key": start, "range_end": self.key("leader\x00"),
+                                   "start_revision": str(revision + 1)}}
+        # Events wake the follower. Only an authoritative read and a
+        # successful conditional transaction can make it the leader.
+        req = urllib.request.Request(self.servers[0] + "/v3/watch", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, context=self.context, timeout=min(10, self.ttl)) as stream:
+                for line in stream:
+                    response = json.loads(line).get("result", {})
+                    if not response or response.get("canceled"):
+                        return "resync"
+                    for event in response.get("events", []):
+                        key = event["kv"]["key"]
+                        if key == start:
+                            return "commit"
+                        if key == leader and event.get("type") == "DELETE":
+                            return "election"
+        except (OSError, http.client.HTTPException, ValueError):
+            self.servers = self.servers[1:] + self.servers[:1]
+            time.sleep(.2)
+        return "resync"
 
     def next_commit(self, latest):
         if not self.head or latest == self.head:
@@ -227,7 +261,7 @@ class Cluster:
 
     def restore(self, db, head, prior=None):
         record = self.manifest(head)
-        self.fetched = self.reused = 0
+        self.fetched = self.reused = self.linked = 0
         old = {}
         if prior and self.previous:
             old_log = json.loads(base64.b64decode(self.previous["wal"])[8:])
@@ -242,11 +276,30 @@ class Cluster:
         redo = db / log["generation"].replace(".generation-", ".redo-")
         redo.mkdir(parents=True)
         (redo / ".journal").touch()
+        live = db / log["generation"]
+        live.mkdir()
         for name in log["files"]:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
                 raise ValueError("invalid WAL path")
+            ids = record["pages"][name]
+            if prior and self.previous and self.previous["pages"].get(name) == ids:
+                # Reuse each immutable image independently. Never link live to redo.
+                for previous, dest in ((prior / old_log["generation"], live), (src, redo)):
+                    candidate = previous / name
+                    try:
+                        if candidate.is_symlink():
+                            continue
+                        with candidate.open("rb") as inp:
+                            if not all(digest(inp.read(4096)) == key for key in ids) or inp.read(1):
+                                continue
+                        (dest / name).hardlink_to(candidate)
+                        self.linked += 1
+                    except OSError:
+                        pass
+                if (redo / name).is_file():
+                    self.reused += len(ids)
+                    continue
             with (redo / name).open("xb") as out:
-                ids = record["pages"][name]
                 for i, key in enumerate(ids):
                     if i % 64 == 0:
                         batch = self.download_batch(list(dict.fromkeys(

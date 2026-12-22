@@ -140,12 +140,36 @@ pub(crate) fn scoped(directory: &Path, text: &str) -> Result<Json> {
     #[serde(deny_unknown_fields)]
     struct Envelope {
         policy: Policy,
-        request: Projection,
+        request: Operation,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Operation {
+        Read(Projection),
+        Write(Change),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Change {
+        table: String,
+        key: Json,
+        changes: BTreeMap<String, Json>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct UpdateGrant {
+        key: String,
+        columns: Vec<String>,
+        #[serde(rename = "where")]
+        predicates: BTreeMap<String, Json>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Policy {
+        #[serde(default)]
         select: BTreeMap<String, Grant>,
+        #[serde(default)]
+        update: BTreeMap<String, UpdateGrant>,
     }
     #[derive(Deserialize)]
     #[serde(untagged, deny_unknown_fields)]
@@ -171,8 +195,63 @@ pub(crate) fn scoped(directory: &Path, text: &str) -> Result<Json> {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
             && !s.is_empty()
     }
-    let denied = "42501: projection denied";
+    let denied = "42501: scoped request denied";
     let Envelope { policy, request: r } = serde_json::from_str(text).map_err(|_| denied)?;
+    let r = match r {
+        Operation::Read(r) => r,
+        Operation::Write(change) => {
+            let rule = policy.update.get(&change.table).ok_or(denied)?;
+            if !ident(&change.table)
+                || !ident(&rule.key)
+                || rule.predicates.is_empty()
+                || change.changes.is_empty()
+            {
+                return Err(denied.into());
+            }
+            let mut sets = Vec::new();
+            let mut params = Vec::new();
+            for (name, value) in change.changes {
+                if !ident(&name)
+                    || !rule.columns.contains(&name)
+                    || name.eq_ignore_ascii_case(&rule.key)
+                    || rule
+                        .predicates
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&name))
+                {
+                    return Err(denied.into());
+                }
+                sets.push(format!("\"{name}\"=?"));
+                params.push(value);
+            }
+            let mut conditions = vec![format!("\"{}\"=?", rule.key)];
+            params.push(change.key);
+            for (column, value) in &rule.predicates {
+                if !ident(column) {
+                    return Err(denied.into());
+                }
+                conditions.push(format!("\"{column}\"=?"));
+                params.push(value.clone());
+            }
+            if params.iter().any(|v| !v.is_string() && !v.is_i64()) {
+                return Err(denied.into());
+            }
+            let sql = format!(
+                "UPDATE \"{}\" SET {} WHERE {}",
+                change.table,
+                sets.join(","),
+                conditions.join(" AND ")
+            );
+            let stmt = bind(&sql, params)?;
+            return Transaction::autocommit(directory, |store| {
+                let status = execute_dml(store, &stmt, true)?;
+                if status != "UPDATE 1" {
+                    return Err(denied.into());
+                }
+                Ok(json!({"status":status}))
+            });
+        }
+    };
     let mut sql = String::from("SELECT ");
     let mut params = Vec::new();
     let grant = policy.select.get(&r.table).ok_or(denied)?;

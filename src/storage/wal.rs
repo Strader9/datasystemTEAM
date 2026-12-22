@@ -292,6 +292,37 @@ fn verified(file: &Path, img: &Image) -> Result<bool> {
     Ok(check.len == img.len && check.pages == img.pages)
 }
 
+// During repair, unreadable media may still have a valid alternate page.
+// Propagate access errors and resource exhaustion instead of replacing files.
+fn repair_check(result: Result<bool>) -> Result<bool> {
+    if let Err(error) = &result
+        && let Some(io) = error.downcast_ref::<std::io::Error>()
+    {
+        #[cfg(windows)]
+        let media = matches!(io.raw_os_error(), Some(23 | 1117));
+        #[cfg(unix)]
+        let media = io.raw_os_error() == Some(5);
+        #[cfg(not(any(unix, windows)))]
+        let media = false;
+        if media || io.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(false);
+        }
+    }
+    result
+}
+
+#[test]
+fn repair_only_retries_media_or_short_reads() {
+    use std::io::{Error, ErrorKind};
+    let check = |error: Error| repair_check(Err(error.into()));
+    assert!(check(ErrorKind::PermissionDenied.into()).is_err());
+    assert!(!check(ErrorKind::UnexpectedEof.into()).unwrap());
+    #[cfg(unix)]
+    assert!(!check(Error::from_raw_os_error(5)).unwrap());
+    #[cfg(windows)]
+    assert!(!check(Error::from_raw_os_error(1117)).unwrap());
+}
+
 // A torn write can damage different pages in the two copies. Never
 // replace either file before a complete verified image has been staged.
 fn reconstruct(stage: &Path, dest: &Path, alternate: &Path, img: &Image) -> Result<NamedTempFile> {
@@ -316,6 +347,10 @@ fn reconstruct(stage: &Path, dest: &Path, alternate: &Path, img: &Image) -> Resu
     }
     tmp.as_file().set_modified(img.modified)?;
     tmp.as_file().sync_all()?;
+    failpoint("after_repair_sync");
+    if !verified(tmp.path(), img)? {
+        return Err("reconstructed WAL image failed readback".into());
+    }
     Ok(tmp)
 }
 
@@ -360,14 +395,14 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
         if !full && !suspicious(&dest, img) && !missing_or_short(&source, img) {
             continue;
         }
-        let live_ok = verified(&dest, img)?;
+        let live_ok = repair_check(verified(&dest, img))?;
         if !live_ok {
             repairs.push((
                 reconstruct(stage.path(), &dest, &source, img)?,
                 dest.clone(),
             ));
         }
-        if !verified(&source, img)? {
+        if !repair_check(verified(&source, img))? {
             images.push((reconstruct(stage.path(), &source, &dest, img)?, source));
         }
     }

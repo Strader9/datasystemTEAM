@@ -42,11 +42,12 @@ with tempfile.TemporaryDirectory() as tmp:
         busy = subprocess.run(cmd, capture_output=True, timeout=10)
         assert busy.returncode == 75 and not (root / "work").exists()
         assert sql("SELECT id FROM t;") == b"id\n1\n"
+    (root / "memory-mib").write_text("128")
     fifo = root / "blocked-input"
     os.mkfifo(fifo)
     blocked = cmd.copy()
     blocked[blocked.index(costs)] = fifo
-    blocked[blocked.index("--wall-seconds") + 1] = "1"
+    blocked[blocked.index("--wall-seconds") + 1] = "3"
     cpus = sorted(os.sched_getaffinity(0))
     reserve = int(len(cpus) > 1)
     blocked[2:2] = ["--reserve-cores", str(reserve), "--open-files", "64"]
@@ -57,6 +58,10 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(.005)
         assert resource.prlimit(busy_solver.pid, resource.RLIMIT_NOFILE)[0] == 64
         assert os.sched_getaffinity(busy_solver.pid) == {cpus[reserve]}
+        contender = cmd.copy()
+        contender[2:2] = ["--slots", "2"]
+        denied = subprocess.run(contender, capture_output=True, timeout=10)
+        assert denied.returncode == 75 and b"memory budget" in denied.stderr
         assert busy_solver.wait(timeout=10) == -signal.SIGALRM
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as solver:
         for i in range(2, 22):

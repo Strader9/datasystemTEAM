@@ -11,9 +11,9 @@ from zipfile import ZipFile
 from cluster import Cluster
 
 
-def exercise(engine, root, servers, retail):
+def exercise(engine, root, config, retail):
     source = root / "source"
-    cfg = dict(name="real", servers=servers, ttl=60)
+    cfg = dict(config, name="real", ttl=60)
     primary, replica = Cluster(cfg, engine), Cluster(cfg, engine)
 
     def run(*args, sql=""):
@@ -70,7 +70,8 @@ def exercise(engine, root, servers, retail):
     assert run(new, sql=totals) == expected
     assert run(new, sql="SELECT SUM(rides) AS n FROM dailychecks;") == (
         "n\n" + str(sum(list(daily.values())[:5])))
-    print("warm restore fetched", replica.fetched, "reused", replica.reused, flush=True)
+    assert replica.linked > 0
+    print("linked images", replica.linked, "warm restore fetched", replica.fetched, "reused", replica.reused, flush=True)
     fault = subprocess.run([engine, "--recover", old],
                            env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": "after_redo_repair"})
     assert fault.returncode == 86

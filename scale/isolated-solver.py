@@ -33,6 +33,25 @@ cpus = cpus[args.reserve_cores:]
 slot = 0
 if args.pool:
     args.pool.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Serialize admission only. The slot lock follows the solver across exec
+    # and is released by the kernel even on SIGKILL.
+    admission = (args.pool / ".admission").open("a+b")
+    fcntl.flock(admission, fcntl.LOCK_EX)
+    budget = args.pool / "memory-mib"
+    if budget.exists():
+        capacity = int(budget.read_text().strip())
+        reserved = 0
+        for path in args.pool.glob("slot-*.lock"):
+            with path.open("rb") as active:
+                try:
+                    fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    value = active.read(32).strip()
+                    if not value.isdigit() or int(value) <= 0:
+                        parser.exit(75, "unknown active reservation\n")
+                    reserved += int(value)
+        if reserved + args.memory_mib > capacity:
+            parser.exit(75, "solver memory budget busy\n")
     for i in range(args.slots):
         lease = (args.pool / f"slot-{i}.lock").open("a+b")
         try:
@@ -40,11 +59,15 @@ if args.pool:
         except BlockingIOError:
             lease.close()
             continue
+        lease.truncate(0)
+        lease.write(str(args.memory_mib).encode())
+        lease.flush()
         slot = i
         os.set_inheritable(lease.fileno(), True)
         break
     else:
         parser.exit(75, "solver admission pool busy\n")
+    admission.close()
 # Linux preserves the timer and inherited lock across exec.
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.alarm(args.wall_seconds)

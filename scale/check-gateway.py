@@ -16,7 +16,9 @@ with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)
     db, archive = state / "db", state / "archive"
     subprocess.run([engine, db], check=True,
-                   input=b"CREATE TABLE t(id INT PRIMARY KEY); INSERT INTO t VALUES(1);")
+                   input=b"CREATE TABLE t(id INT PRIMARY KEY); INSERT INTO t VALUES(1);"
+                         b"CREATE TABLE notes(id INT PRIMARY KEY,tenant INT,msg TEXT);"
+                         b"INSERT INTO notes VALUES(1,7,'a'),(2,8,'b');")
     args = [sys.executable, str(Path(__file__).with_name("gateway.py")), db,
             state, archive, "--engine", engine]
 
@@ -89,10 +91,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request({"table": "t", "columns": ["id"], "where": {"id": 1}})["error"] == "denied"
         role({"select": {"t": {"columns": ["id"], "where": {}}}})
         assert request({"table": "t", "columns": ["id"]})["error"] == "denied"
+        role({"update": {"notes": {"key": "id", "where": {"tenant": 7}, "columns": ["msg"]}}})
+        change = {"table": "notes", "key": 1, "changes": {"msg": "new ' text"}}
+        assert request({**change, "key": 2})["error"] == "denied"
+        assert request({**change, "changes": {"tenant": 9}})["error"] == "denied"
+        assert request(change)["status"] == "UPDATE 1"
+        role("reader")
+        assert request("SELECT msg FROM notes ORDER BY id")["rows"] == [["new ' text"], ["b"]]
         records = events()
         assert len({e["epoch"] for e in records}) == 2
-        assert sum(e["event"] == "finished" for e in records) == 15
-        assert sum(e["event"] == "replicated" for e in records) == 4
+        assert sum(e["event"] == "finished" for e in records) == 19
+        assert sum(e["event"] == "replicated" for e in records) == 5
         Audit(state, key)
         tampered = state / "tampered"
         tampered.mkdir()

@@ -111,7 +111,7 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                                     except OSError:
                                         audit("delivery_failed", **tag)
                                     continue
-                                role, mode = "projection", "--request-scoped"
+                                role, mode = "scoped", "--request-scoped"
                             else:
                                 mode = "--request-read-only" if role == "reader" else "--request"
                             audit("dispatch", role=role, size=len(data), **tag)
@@ -172,7 +172,7 @@ if __name__ == "__main__":
             current = private = None
             try:
                 while True:
-                    head = cluster.get("head")
+                    head, revision = cluster.latest()
                     if head is None:
                         raise ValueError("bootstrap cluster before serving")
                     if cluster.head != head:
@@ -188,7 +188,7 @@ if __name__ == "__main__":
                         serve(private, args.state.resolve(), args.archive.resolve(), args.engine.resolve(),
                               args.audit_key, cluster)
                         break
-                    time.sleep(1)
+                    cluster.wait_change(revision)
             finally:
                 if current:
                     current.cleanup()
