@@ -52,18 +52,42 @@ with tempfile.TemporaryDirectory() as tmp:
             assert n == -balance and n >= last and 0 <= q <= 10*n and 0 <= ph <= 500*n
             last = n
 
+    # Bound telemetry memory even during multi-day runs. Include process startup.
+    histogram = [0] * 33
+    worst_us = peak_bytes = measured = 0
+
+    def timed(fn, *args):
+        begin = time.monotonic_ns()
+        fn(*args)
+        return (time.monotonic_ns() - begin) // 1000
+
+    def p99_upper():
+        count = 0
+        for bits, frequency in enumerate(histogram):
+            count += frequency
+            if count * 100 >= measured * 99:
+                return (1 << bits) - 1
+
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=12) as pool:
         for cycle in range(1, rounds + 1):
-            jobs = [pool.submit(write, b) for b in buckets] + [pool.submit(read) for _ in range(4)]
+            jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read) for _ in range(4)]
             for job in jobs:
-                job.result()
+                elapsed = job.result()
+                if elapsed is not None:
+                    histogram[elapsed.bit_length()] += 1
+                    worst_us = max(worst_us, elapsed)
+                    measured += 1
             assert tuple(map(int, run(query).splitlines()[1].split())) == tuple(
                 cycle * x for x in (*totals, -totals[0]))
             if cycle % 10 == 0 or cycle == rounds:
                 assert run("", "--verify").startswith("VERIFY files=")
                 assert run("", "--recover") == "RECOVER repaired_files=0"
+                size = sum(f.stat().st_size for f in db.rglob("*") if f.is_file())
+                peak_bytes = max(size, peak_bytes)
                 if cycle % 500 and cycle != rounds:
                     continue
                 print(cycle, "rounds", 8 * cycle, "writes", 80 * cycle, "snapshots",
-                      round(time.monotonic() - start, 2), "seconds", flush=True)
+                      round(time.monotonic() - start, 2), "seconds",
+                      "writer p99 <=", p99_upper(), "us, max", worst_us, "us",
+                      "db bytes", size, "sampled peak", peak_bytes, flush=True)

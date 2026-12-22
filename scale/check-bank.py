@@ -73,6 +73,9 @@ with tempfile.TemporaryDirectory() as tmp:
     scoped({**write, "key": "telephone"}, False)
     assert before == (db / "commit.wal").read_bytes()
     policy["update"]["calls"]["key"] = "rid"
+    policy["update"]["calls"]["allowed_values"] = {"duration": [262]}
+    for value in (261, "262", -1):
+        scoped({**write, "changes": {"duration": value}}, False)
     assert scoped(write)["status"] == "UPDATE 1"
     assert subprocess.check_output([engine, db], input=b"SELECT duration FROM calls WHERE rid=1;").splitlines()[-1] == b"262"
     print("Bank Marketing: 41188 records,", len(counts), "groups,", n, "authorized rows, denials OK")

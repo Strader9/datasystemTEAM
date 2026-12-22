@@ -178,7 +178,15 @@ if __name__ == "__main__":
                     if cluster.head != head:
                         stage = tempfile.TemporaryDirectory(dir=args.db)
                         dest = Path(stage.name).resolve() / "db"
-                        cluster.restore(dest, cluster.next_commit(head), private)
+                        target = cluster.next_commit(head)
+                        try:
+                            cluster.restore(dest, target, private)
+                        except ValueError:
+                            stage.cleanup()
+                            newest = cluster.get("head")
+                            if newest and cluster.expired(target, newest):
+                                continue
+                            raise
                         if current:
                             current.cleanup()
                         current, private = stage, dest

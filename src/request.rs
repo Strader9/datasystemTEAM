@@ -160,6 +160,8 @@ pub(crate) fn scoped(directory: &Path, text: &str) -> Result<Json> {
     struct UpdateGrant {
         key: String,
         columns: Vec<String>,
+        #[serde(default)]
+        allowed_values: BTreeMap<String, Vec<Json>>,
         #[serde(rename = "where")]
         predicates: BTreeMap<String, Json>,
     }
@@ -213,6 +215,11 @@ pub(crate) fn scoped(directory: &Path, text: &str) -> Result<Json> {
             for (name, value) in change.changes {
                 if !ident(&name)
                     || !rule.columns.contains(&name)
+                    || (!rule.allowed_values.is_empty()
+                        && !rule
+                            .allowed_values
+                            .get(&name)
+                            .is_some_and(|values| values.contains(&value)))
                     || name.eq_ignore_ascii_case(&rule.key)
                     || rule
                         .predicates

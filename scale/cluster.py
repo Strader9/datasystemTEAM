@@ -27,6 +27,10 @@ class Cluster:
         if not self.servers or not re.fullmatch("[A-Za-z0-9_-]+", config["name"]):
             raise ValueError("bad cluster configuration")
         self.prefix = "/scale/" + config["name"] + "/"
+        self.history = config.get("history_limit")
+        if self.history is not None and (type(self.history) is not int or self.history < 1):
+            raise ValueError("history_limit must be a positive integer")
+        self.cluster_id = config.get("cluster_id")
         self.ttl = int(config.get("ttl", 30))
         if self.ttl < 5:
             raise ValueError("lease too short")
@@ -45,12 +49,17 @@ class Cluster:
         self.previous = None
 
     def call(self, route, body):
+        if self.cluster_id is not None and route != "kv/range":
+            # Probe the selected endpoint before a mutation, including after failover.
+            self.call("kv/range", {"key": self.key("leader"), "keys_only": True})
         for server in self.servers:
             try:
                 req = urllib.request.Request(server + "/v3/" + route, json.dumps(body).encode(),
                                              {"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, context=self.context, timeout=2) as r:
                     reply = json.load(r)
+                if self.cluster_id is not None and str(reply.get("header", {}).get("cluster_id")) != str(self.cluster_id):
+                    raise ValueError("wrong etcd cluster")
                 if "error" in reply:
                     raise RuntimeError(reply["error"])
                 self.servers = [server] + [s for s in self.servers if s != server]
@@ -111,11 +120,23 @@ class Cluster:
             time.sleep(.2)
         return "resync"
 
+    @staticmethod
+    def expired(head, latest):
+        old, new = json.loads(head), json.loads(latest)
+        return (old.get("lineage") and old["lineage"] == new.get("lineage")
+                and old["seq"] < new["floor"]["seq"])
+
     def next_commit(self, latest):
         if not self.head or latest == self.head:
             return latest
+        if self.expired(self.head, latest):
+            return latest
         parent = digest(self.head)
         head = self.get("next/" + parent)
+        if head is None:
+            current = self.get("head")
+            if current and self.expired(self.head, current):
+                return current
         if not head or json.loads(head).get("parent") != parent:
             raise ValueError("broken WAL history, restore a new verified baseline")
         return head
@@ -181,7 +202,8 @@ class Cluster:
             if not self.put(name, part, [self.compare(name, None)]) and self.get(name) != part:
                 raise ValueError("manifest collision")
             chunks.append(tag)
-        return json.dumps(dict(version=record["version"], parent=record["parent"], chunks=chunks)).encode()
+        stub = {k: v for k, v in record.items() if k not in ("pages", "wal", "stream")}
+        return json.dumps(dict(stub, chunks=chunks)).encode()
 
     def upload_batch(self, pending):
         if not pending:
@@ -216,10 +238,60 @@ class Cluster:
         self.fetched += len(keys)
         return result
 
+    def upload_wal(self, version, wal):
+        for offset in range(0, len(wal), 65536):
+            key = f"wal/{version}/{offset}"
+            if not self.put(key, wal[offset:offset+65536], [self.compare(key, None)]):
+                raise ValueError("duplicate WAL version")
+        return {"bytes": len(wal), "sha256": digest(wal)}
+
+    def read_wal(self, record):
+        if "stream" not in record:
+            return base64.b64decode(record["wal"], validate=True)
+        size = record["stream"]["bytes"]
+        data = bytearray()
+        for offset in range(0, size, 65536):
+            part = self.get(f"wal/{record['version']}/{offset}")
+            if not part or len(part) != min(65536, size - offset):
+                raise ValueError("missing or truncated WAL block")
+            data.extend(part)
+        if digest(data) != record["stream"]["sha256"]:
+            raise ValueError("damaged WAL stream")
+        return bytes(data)
+
+    def advance_history(self, record, writes):
+        old = json.loads(self.head) if self.head else {}
+        if "lineage" not in old:
+            if self.history:
+                record.update(lineage=record["version"], seq=0, floor={"seq": 0},
+                              history_limit=self.history)
+            return
+        limit = old["history_limit"]
+        if self.history is not None and self.history != limit:
+            raise ValueError("history_limit differs from initialized retention policy")
+        floor = old["floor"]
+        if "id" not in floor:
+            floor = dict(seq=0, id=record["parent"], version=old["version"])
+        seq = old["seq"] + 1
+        if seq - floor["seq"] > limit:
+            link = "next/" + floor["id"]
+            successor = self.get(link)
+            step = json.loads(successor or b"{}")
+            if (step.get("parent") != floor["id"] or step.get("lineage") != old["lineage"]
+                    or step.get("seq") != floor["seq"] + 1
+                    or not re.fullmatch("[0-9a-f]{32}", floor["version"])):
+                raise ValueError("broken retention chain")
+            prefix = "wal/" + floor["version"]
+            writes.extend([dict(request_delete_range=dict(key=self.key(link))),
+                           dict(request_delete_range=dict(key=self.key(prefix + "/"),
+                                                          range_end=self.key(prefix + "0")))])
+            floor = dict(seq=step["seq"], id=digest(successor), version=step["version"])
+        record.update(lineage=old["lineage"], seq=seq, floor=floor, history_limit=limit)
+
     def publish(self, db):
         subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
         wal = (db / "commit.wal").read_bytes()
-        if self.previous and self.previous["wal"] == enc(wal):
+        if self.previous and self.previous.get("wal") == enc(wal):
             self.fence()
             return
         log = json.loads(wal[8:])
@@ -244,12 +316,16 @@ class Cluster:
                         self.upload_batch(pending)
         self.upload_batch(pending)
         parent = digest(self.head) if self.head else None
-        record = dict(version=uuid.uuid4().hex, parent=parent, wal=enc(wal), pages=pages)
+        version = uuid.uuid4().hex
+        record = dict(version=version, parent=parent, pages=pages)
+        writes = []
+        self.advance_history(record, writes)
+        record["stream"] = self.upload_wal(version, wal)
         head = self.pack(record)
         if len(head) > 400000:
             raise ValueError("experimental cluster manifest limit")
         conditions = [self.compare("leader", self.token), self.compare("head", self.head)]
-        writes = [{"request_put": {"key": self.key("head"), "value": enc(head)}}]
+        writes.append({"request_put": {"key": self.key("head"), "value": enc(head)}})
         if parent:
             link = "next/" + parent
             conditions.append(self.compare(link, None))
@@ -257,7 +333,7 @@ class Cluster:
         if not self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded"):
             raise RuntimeError("publication fenced")
         self.head = head
-        self.previous = record
+        self.previous = dict(record, wal=enc(wal))
 
     def restore(self, db, head, prior=None):
         record = self.manifest(head)
@@ -269,7 +345,7 @@ class Cluster:
             for name, ids in self.previous["pages"].items():
                 for i, key in enumerate(ids):
                     old[key] = (src / name, i * 4096)
-        wal = base64.b64decode(record["wal"], validate=True)
+        wal = self.read_wal(record)
         log = json.loads(wal[8:])
         if not re.fullmatch(r"\.generation-[A-Za-z0-9]+", log["generation"]):
             raise ValueError("invalid generation")
@@ -326,4 +402,4 @@ class Cluster:
         for mode in ("--recover", "--verify"):
             subprocess.run([self.engine, mode, db], check=True, stdout=subprocess.DEVNULL)
         self.head = head
-        self.previous = record
+        self.previous = dict(record, wal=enc(wal))

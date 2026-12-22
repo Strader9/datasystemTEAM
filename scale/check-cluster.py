@@ -1,6 +1,5 @@
 """Start three disposable loopback etcd members and two independent Scale workspaces."""
 import json
-import base64
 import os
 import shutil
 from pathlib import Path
@@ -67,6 +66,26 @@ with tempfile.TemporaryDirectory() as temp:
             a = Cluster(cfg, engine)
             b = Cluster(cfg, engine)
             assert a.acquire()
+        cfg.update(history_limit=1, cluster_id=a.preflight()["cluster"])
+        a.history = b.history = 1
+        a.cluster_id = b.cluster_id = cfg["cluster_id"]
+        wrong = Cluster(dict(cfg, cluster_id="0"), engine)
+        try:
+            wrong.put("wrong", b"bad", [])
+        except ValueError:
+            assert b.get("wrong") is None
+        else:
+            raise AssertionError("wrong cluster accepted")
+        payload = bytes(range(256)) * 700
+        sample = dict(version="fixture", stream=a.upload_wal("fixture", payload))
+        assert b.read_wal(sample) == payload
+        assert a.put("wal/fixture/65536", bytes(65536), [])
+        try:
+            b.read_wal(sample)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("corrupt WAL accepted")
         db = root / "one"
         def sql(db, query):
             return subprocess.check_output([engine, db], input=query.encode())
@@ -113,6 +132,25 @@ with tempfile.TemporaryDirectory() as temp:
             raise AssertionError("old leader published")
         sql(other, "INSERT INTO t VALUES(3);")
         b.publish(other)
+        from cluster import digest
+        assert b.get("next/" + digest(first)) is None
+        assert b.get("wal/" + json.loads(first)["version"] + "/0") is None
+        lag = Cluster(dict(cfg, servers=b.servers), engine)
+        lag.head = first
+        assert lag.next_commit(b.head) == b.head
+        lag.restore(root / "lag", lag.next_commit(b.head))
+        assert (root / "lag/commit.wal").read_bytes() == (other / "commit.wal").read_bytes()
+        damaged = root / "lag"
+        (damaged / "commit.wal").write_bytes(b"DSW2")
+        gen = (damaged / "current-generation").read_text()
+        largest = max(lag.previous["pages"], key=lambda k: len(lag.previous["pages"][k]))
+        for image in (gen, gen.replace(".generation-", ".redo-")):
+            (damaged / image / largest).write_bytes(b"bad")
+        assert subprocess.run([engine, "--verify", damaged], capture_output=True).returncode
+        healed = root / "healed"
+        lag.restore(healed, lag.get("head"), damaged)
+        assert lag.fetched > 0 and sql(healed, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n3\n"
+        assert a.next_commit(b.head) == b.head
         final = root / "three"
         a.restore(final, a.get("head"))
         assert sql(final, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n3\n"
@@ -134,8 +172,8 @@ with tempfile.TemporaryDirectory() as temp:
                 services.append(service)
                 if i == 1:
                     def wait_for_shadow():
-                        generation = json.loads(base64.b64decode(
-                            b.manifest(b.get("head"))["wal"])[8:])["generation"]
+                        generation = json.loads(b.read_wal(
+                            b.manifest(b.get("head")))[8:])["generation"]
                         for _ in range(200):
                             assert service.poll() is None and not (state / "scale.sock").exists()
                             for ptr in work.glob("*/db/current-generation"):

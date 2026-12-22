@@ -37,11 +37,15 @@ with tempfile.TemporaryDirectory() as tmp:
     cmd = [sys.executable, Path(__file__).with_name("isolated-solver.py"), "--engine", engine,
            "--pool", root, "--wall-seconds", "90", "--memory-mib", "96", "--cpu-seconds", "60", "--", "--solve-quota",
            costs, "64", root / "work", "2"]
+    (root / "max-slots").write_text("1")
+    (root / "max-cores").write_text("1")
+    cmd[2:2] = ["--slots", "4", "--cores", "4"]
     with (root / "slot-0.lock").open("a+b") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         busy = subprocess.run(cmd, capture_output=True, timeout=10)
         assert busy.returncode == 75 and not (root / "work").exists()
         assert sql("SELECT id FROM t;") == b"id\n1\n"
+    (root / "max-slots").write_text("4")
     (root / "memory-mib").write_text("128")
     fifo = root / "blocked-input"
     os.mkfifo(fifo)
@@ -57,6 +61,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 break
             time.sleep(.005)
         assert resource.prlimit(busy_solver.pid, resource.RLIMIT_NOFILE)[0] == 64
+        assert resource.prlimit(busy_solver.pid, resource.RLIMIT_CORE) == (0, 0)
         assert os.sched_getaffinity(busy_solver.pid) == {cpus[reserve]}
         contender = cmd.copy()
         contender[2:2] = ["--slots", "2"]

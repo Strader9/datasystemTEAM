@@ -37,6 +37,14 @@ if args.pool:
     # and is released by the kernel even on SIGKILL.
     admission = (args.pool / ".admission").open("a+b")
     fcntl.flock(admission, fcntl.LOCK_EX)
+    # Operator ceilings apply even if a caller asks for more slots or cores.
+    for name, attr in (("max-slots", "slots"), ("max-cores", "cores")):
+        path = args.pool / name
+        if path.exists():
+            maximum = int(path.read_text().strip())
+            if maximum < 1:
+                parser.error("pool limits must be positive")
+            setattr(args, attr, min(maximum, getattr(args, attr)))
     budget = args.pool / "memory-mib"
     if budget.exists():
         capacity = int(budget.read_text().strip())
@@ -74,7 +82,8 @@ signal.alarm(args.wall_seconds)
 os.nice(10)
 start = (slot * args.cores) % len(cpus)
 os.sched_setaffinity(0, (cpus[start:] + cpus[:start])[:args.cores])
-for kind, limit in ((resource.RLIMIT_AS, args.memory_mib << 20),
+for kind, limit in ((resource.RLIMIT_CORE, 0),
+                    (resource.RLIMIT_AS, args.memory_mib << 20),
                     (resource.RLIMIT_CPU, args.cpu_seconds),
                     (resource.RLIMIT_NOFILE, args.open_files),
                     (resource.RLIMIT_FSIZE, args.file_mib << 20)):
