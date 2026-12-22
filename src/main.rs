@@ -4,6 +4,7 @@ mod file_import;
 mod index;
 mod join;
 mod query;
+mod solver;
 mod storage;
 mod topn;
 
@@ -31,6 +32,12 @@ enum OutputFormat {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--solve-model").is_some() {
+        if args.next().is_some() {
+            return Err("expected --solve-model with JSON on stdin".into());
+        }
+        return solver::command();
+    }
     if let Some(mode) =
         args.next_if(|s| s == "--preview-file" || s == "--import-file" || s == "--file-sheets")
     {

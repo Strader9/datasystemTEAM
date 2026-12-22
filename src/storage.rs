@@ -76,16 +76,26 @@ pub struct Transaction {
 impl Transaction {
     // Only replay self-contained SQL mutations. Never repeat client I/O or
     // retry an error after the WAL commit point.
+    #[cfg(not(target_os = "wasi"))]
+    fn pause_after_collision(attempt: u32) {
+        // No locks or staged generation survive the failed try_commit.
+        let jitter = std::process::id().wrapping_mul(2654435761) >> 22;
+        std::thread::sleep(std::time::Duration::from_micros(
+            ((256 + jitter) << attempt) as u64,
+        ));
+    }
+
     pub fn autocommit<T>(base: &Path, apply: impl Fn(&Store) -> Result<T>) -> Result<T> {
         #[cfg(not(target_os = "wasi"))]
         {
             fs::create_dir_all(base)?;
-            for _ in 0..2 {
+            for attempt in 0..2 {
                 let tx = Self::optimistic(base)?;
                 let result = apply(&tx.store)?;
                 if tx.try_commit()? {
                     return Ok(result);
                 }
+                Self::pause_after_collision(attempt);
             }
         }
         let tx = Self::begin(base)?;
@@ -188,7 +198,22 @@ impl Transaction {
         Ok(())
     }
 
+    // Skip WAL construction for candidates that have already lost.
+    // The exclusive comparison after WAL preparation remains authoritative.
+    #[cfg(not(target_os = "wasi"))]
+    fn superseded(&self) -> Result<bool> {
+        if self.preparation.is_none() {
+            return Ok(false);
+        }
+        let publication = open_lock(&self.base.join("publication.lock"))?;
+        publication.lock_shared()?;
+        Ok(current_generation(&self.base)? != self.store._source)
+    }
     fn try_commit(self) -> Result<bool> {
+        #[cfg(not(target_os = "wasi"))]
+        if self.superseded()? {
+            return Ok(false);
+        }
         self.store.validate_rules()?;
         // Never truncate a linked revision file: older snapshots share its inode.
         for table in self.store.writes.borrow().iter() {
@@ -1199,6 +1224,34 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn stale_candidate_is_detected_before_redo() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let first = Transaction::begin(base)?;
+        first.store.create(
+            "t",
+            &[Column {
+                name: "id".into(),
+                kind: Kind::Int,
+            }],
+        )?;
+        first.commit()?;
+        let stale = Transaction::optimistic(base)?;
+        assert!(!stale.superseded()?);
+        stale.store.insert("t", &[vec![Value::Int(7)]])?;
+        let live = Transaction::optimistic(base)?;
+        live.store.insert("t", &[vec![Value::Int(8)]])?;
+        live.commit()?;
+        assert!(stale.superseded()?);
+        assert!(!stale.try_commit()?);
+        assert_eq!(
+            Store::open(base, true)?.scan("t", BTreeMap::new())?.rows,
+            vec![vec![Value::Int(8)]]
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "wasi"))]
     #[test]
     fn parallel_candidates_have_one_winner() -> Result<()> {
         let tmp = tempfile::tempdir()?;

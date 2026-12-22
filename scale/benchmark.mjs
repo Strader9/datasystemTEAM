@@ -15,11 +15,13 @@ if (!exe) throw Error('Build Scale with cargo build --release --locked')
 const root = await mkdtemp(join(tmpdir(),'datasystem-scale-'))
 const db = join(root,'db'), csv = join(root,'orders.csv')
 const ms = {}
+const started=performance.now()
 function execute(name,args,input=''){
   const start = performance.now()
   const result = spawnSync(exe,args,{input,encoding:'utf8',windowsHide:true})
   if(result.status!==0) throw result.error ?? Error(result.stderr)
   ms[name] = Math.round(performance.now()-start)
+  console.error(name,ms[name]+' ms')
   return result.stdout.trim().replaceAll('\r','')
 }
 try{
@@ -32,9 +34,14 @@ try{
       await file.writeFile(lines.join(''))
     }
   }finally{await file.close()}
+  ms.generate=Math.round(performance.now()-started)
   assert.equal(JSON.parse(execute('import',['--import-file',db,'orders',csv])).count,rows)
   execute('index',[db],'CREATE INDEX ix ON orders(id);')
   assert.equal(execute('count',[db],'SELECT COUNT(*) AS n FROM orders;'),'n\n'+rows)
+  const tail=rows%991
+  const sum=Math.floor(rows/991)*991*990/2+tail*(tail+1)/2
+  assert.equal(execute('checksum',[db],'SELECT SUM(id) AS ids,SUM(amount) AS amounts FROM orders;'),
+    'ids\tamounts\n'+rows*(rows+1)/2+'\t'+sum)
   let seed=20261217
   const ids=new Set()
   while(ids.size<70){
@@ -50,7 +57,7 @@ try{
   const plan=execute('plan',[db],'EXPLAIN ANALYZE '+sql)
   assert.match(plan,/B\+ Tree/)
   assert.equal(execute('scrub',['--recover',db]),'RECOVER repaired_files=0')
-  console.log(JSON.stringify({rows,matched:keys.length,ms,plan},null,2))
+  console.log(JSON.stringify({rows,matched:keys.length,sum,ms,plan},null,2))
 }finally{
   await rm(root,{recursive:true,force:true})
 }

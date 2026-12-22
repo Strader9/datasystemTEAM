@@ -1,0 +1,73 @@
+{
+  "goal": "exact",
+  "target": [
+    11,
+    7
+  ],
+  "variables": [
+    [
+      {
+        "delta": 1,
+        "effects": [
+          4,
+          0
+        ]
+      },
+      {
+        "delta": 2,
+        "effects": [
+          5,
+          1
+        ]
+      }
+    ],
+    [
+      {
+        "delta": -3,
+        "effects": [
+          0,
+          4
+        ]
+      },
+      {
+        "delta": -1,
+        "effects": [
+          1,
+          2
+        ]
+      }
+    ],
+    [
+      {
+        "delta": 4,
+        "effects": [
+          6,
+          3
+        ]
+      },
+      {
+        "delta": 2,
+        "effects": [
+          4,
+          4
+        ]
+      }
+    ],
+    [
+      {
+        "delta": 1,
+        "effects": [
+          1,
+          0
+        ]
+      },
+      {
+        "delta": 2,
+        "effects": [
+          2,
+          1
+        ]
+      }
+    ]
+  ]
+}

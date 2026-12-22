@@ -274,17 +274,7 @@ struct Item {
     hi: i64,
     groups: Vec<usize>,
 }
-#[derive(Clone, Default)]
-struct Path {
-    edits: Vec<(usize, i128)>,
-    movement: i128,
-}
-impl Path {
-    fn cost(&self) -> (usize, i128) {
-        (self.edits.len(), self.movement)
-    }
-}
-
+use crate::solver::Path;
 // State = outstanding deltas, or outstanding lead over each rival. Equal
 // states have the same future choices. Keep the cheapest prefix per state.
 fn search(
@@ -393,7 +383,8 @@ fn search(
     if leader.is_some() {
         need.push(0)
     }
-    let mut states = BTreeMap::from([(need, Path::default())]);
+    let config = crate::solver::limits();
+    let mut states = crate::solver::Frontier::start(need, config.states);
     let mut work = 0usize;
     let mut best: Option<Path> = None;
     for (id, low, high, affected) in vars {
@@ -401,8 +392,8 @@ fn search(
             down[i] -= low;
             up[i] -= high;
         }
-        let mut next = BTreeMap::<Vec<i128>, Path>::new();
-        for (state, path) in states {
+        let mut next = crate::solver::Frontier::new(config.states);
+        states.visit(|state, path| {
             let mut lo = low;
             let mut hi = high;
             for &i in &affected {
@@ -421,10 +412,7 @@ fn search(
             }
             for delta in lo..=hi {
                 work += 1;
-                if work > 2_000_000
-                    || next.len() > 100_000
-                    || next.len().saturating_mul(width + path.edits.len()) > 2_000_000
-                {
+                if work > config.steps {
                     return Err(
                         "linked search budget exceeded; narrow bounds or filter the input".into(),
                     );
@@ -457,10 +445,11 @@ fn search(
                 if rest[..width].iter().all(|v| *v == 0) {
                     best = Some(chosen)
                 } else {
-                    next.insert(rest, chosen);
+                    next.insert(rest, chosen)?;
                 }
             }
-        }
+            Ok(())
+        })?;
         states = next;
         if states.is_empty() {
             break;
@@ -692,6 +681,7 @@ impl Linked {
         sink: Option<&mut OutputSink<'_>>,
         limit: usize,
     ) -> Result<Stats> {
+        crate::solver::configure()?;
         if self.rejoin {
             return self.rejoin(store, fields, source, filter, sink, limit);
         }
@@ -831,8 +821,9 @@ impl Linked {
         )?;
         Ok(Stats::operator(
             &format!(
-                "LinkedSolve pairs={pairs} sources={} spill_bytes={bytes}",
-                items.len()
+                "LinkedSolve pairs={pairs} sources={} spill_bytes={bytes} solver_spill_bytes={}",
+                items.len(),
+                crate::solver::spill_bytes()
             ),
             seen,
             if self.report {

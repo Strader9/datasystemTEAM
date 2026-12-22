@@ -112,18 +112,29 @@ pub(super) fn replace(tmp: NamedTempFile, path: &Path) -> Result<()> {
     let source = tmp.into_temp_path();
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let (from, to) = (wide(&source), wide(path));
-    // SAFETY: both paths are owned NUL-terminated UTF-16 buffers on the same volume.
-    if unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
+    // Retry only a failed rename of this exact staged file. Never replay
+    // SQL or restart a transaction after publishing a WAL record.
+    for delay in [0, 1, 2, 4, 8, 16, 32] {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay))
+        }
+        // SAFETY: paths are owned NUL-terminated UTF-16 buffers on one volume.
+        if unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if delay == 32 || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+            return Err(error.into());
+        }
     }
-    Ok(())
+    unreachable!()
 }
 
 fn copy_pages(path: &Path, mut dest: impl Write) -> Result<Image> {

@@ -385,7 +385,10 @@ impl Linked {
             )?;
         }
         Ok(Stats::operator(
-            &label,
+            &format!(
+                "{label} solver_spill_bytes={}",
+                crate::solver::spill_bytes()
+            ),
             seen,
             if self.trace {
                 affected.iter().sum::<i64>() as usize
@@ -409,18 +412,17 @@ fn solve(
     leader: Option<usize>,
     rank: Option<usize>,
 ) -> Result<Path> {
-    let done = |s: &[i128]| {
-        if let Some(k) = rank {
-            return s.iter().filter(|&&n| n > 0).count() + 1 == k;
-        }
-        s.iter()
-            .all(|&n| if leader.is_some() { n <= 0 } else { n == 0 })
+    use crate::solver::Goal;
+    let goal = match (leader, rank) {
+        (_, Some(k)) => Goal::Rank(k),
+        (Some(_), _) => Goal::Lead,
+        _ => Goal::Exact,
     };
+    let done = |s: &[i128]| goal.done(s);
     if done(need) {
         return Ok(Path::default());
     }
-    let mut low = vec![0i128; need.len()];
-    let mut high = low.clone();
+
     let mut rows = vec![];
     let mut best: Option<Path> = None;
     let cells = options.iter().filter(|c| c.len() > 1).fold(0usize, |n, c| {
@@ -475,19 +477,7 @@ fn solve(
         if effects.len() == 1 {
             continue;
         }
-        let mut min = vec![0; need.len()];
-        let mut max = min.clone();
-        for diff in effects.keys() {
-            for (i, &n) in diff.iter().enumerate() {
-                min[i] = min[i].min(n);
-                max[i] = max[i].max(n)
-            }
-        }
-        for i in 0..need.len() {
-            low[i] += min[i];
-            high[i] += max[i]
-        }
-        rows.push((id, effects, min, max));
+        rows.push((id, effects));
     }
     if let Some(p) = best {
         return Ok(p);
@@ -496,7 +486,7 @@ fn solve(
     // One complement lookup replaces a Cartesian product of choices.
     if leader.is_none() {
         let mut index = BTreeMap::<&[i128], (usize, i128)>::new();
-        for (id, effects, _, _) in &rows {
+        for (id, effects) in &rows {
             for (effect, &d) in effects {
                 if d == 0 {
                     continue;
@@ -530,74 +520,7 @@ fn solve(
             return Ok(path);
         }
     }
-    rows.sort_by_key(|r| r.1.len());
-    let mut states = BTreeMap::from([(need.to_vec(), Path::default())]);
-    let mut work = 0usize;
-    for (id, effects, min, max) in rows {
-        for i in 0..need.len() {
-            low[i] -= min[i];
-            high[i] -= max[i]
-        }
-        let mut next = BTreeMap::<Vec<i128>, Path>::new();
-        for (state, p) in states {
-            'choice: for (diff, &d) in &effects {
-                work += 1;
-                if work > 2_000_000
-                    || next.len() > 100_000
-                    || next.len().saturating_mul(need.len() + p.edits.len()) > 2_000_000
-                {
-                    return Err("rejoin search budget exceeded".into());
-                }
-                let cost = (p.edits.len() + usize::from(d != 0), p.movement + d.abs());
-                if best.as_ref().is_some_and(|b| b.cost() <= cost) {
-                    continue;
-                }
-                let mut rest = state.clone();
-                let mut ahead = 0;
-                let mut possible = 0;
-                for i in 0..rest.len() {
-                    rest[i] -= diff[i];
-                    if rest[i] > high[i] {
-                        if rank.is_none() {
-                            continue 'choice;
-                        }
-                        ahead += 1;
-                        rest[i] = high[i] + 1;
-                    }
-                    if rest[i] > low[i] {
-                        possible += 1
-                    }
-                    if rest[i] < low[i] {
-                        if leader.is_none() {
-                            continue 'choice;
-                        }
-                        rest[i] = low[i];
-                    }
-                }
-                if rank.is_some_and(|k| ahead >= k || possible + 1 < k) {
-                    continue;
-                }
-                if next.get(&rest).is_some_and(|b| b.cost() <= cost) {
-                    continue;
-                }
-                let mut path = p.clone();
-                if d != 0 {
-                    path.edits.push((id, d));
-                    path.movement += d.abs()
-                }
-                if done(&rest) {
-                    best = Some(path)
-                } else {
-                    next.insert(rest, path);
-                }
-            }
-        }
-        states = next;
-        if states.is_empty() {
-            break;
-        }
-    }
-    best.ok_or_else(|| "no feasible rejoin adjustment".into())
+    crate::solver::execute(rows, need, goal)
 }
 
 #[cfg(test)]

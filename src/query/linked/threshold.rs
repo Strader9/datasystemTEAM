@@ -77,7 +77,8 @@ pub(super) fn solve(items: &[Item], thresholds: &[Vec<i64>], need: Vec<i128>) ->
         return Err(impossible.into());
     }
     rows.sort_by_key(|(id, _, _)| i128::from(items[*id].hi) - i128::from(items[*id].lo));
-    let mut states = BTreeMap::from([(need, Path::default())]);
+    let config = crate::solver::limits();
+    let mut states = crate::solver::Frontier::start(need, config.states);
     let mut work = 0usize;
     let mut best: Option<Path> = None;
     for (id, cuts, limits) in rows {
@@ -85,8 +86,8 @@ pub(super) fn solve(items: &[Item], thresholds: &[Vec<i64>], need: Vec<i128>) ->
             low[g] -= a;
             high[g] -= b;
         }
-        let mut next = BTreeMap::<Vec<i128>, Path>::new();
-        for (state, path) in states {
+        let mut next = crate::solver::Frontier::new(config.states);
+        states.visit(|state, path| {
             'band: for band in cuts.windows(2) {
                 let (mut l, mut h) = (band[0], band[1] - 1);
                 let mut active = false;
@@ -110,10 +111,7 @@ pub(super) fn solve(items: &[Item], thresholds: &[Vec<i64>], need: Vec<i128>) ->
                 }
                 for v in l..=h {
                     work += 1;
-                    if work > 2_000_000
-                        || next.len() >= 100_000
-                        || next.len().saturating_mul(state.len() + path.edits.len()) > 2_000_000
-                    {
+                    if work > config.steps {
                         return Err("threshold search budget exceeded".into());
                     }
                     let mut rest = state.clone();
@@ -131,11 +129,12 @@ pub(super) fn solve(items: &[Item], thresholds: &[Vec<i64>], need: Vec<i128>) ->
                     if rest.iter().all(|v| *v == 0) {
                         best = Some(p)
                     } else if next.get(&rest).is_none_or(|b| p.cost() < b.cost()) {
-                        next.insert(rest, p);
+                        next.insert(rest, p)?;
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         states = next;
         if states.is_empty() {
             break;

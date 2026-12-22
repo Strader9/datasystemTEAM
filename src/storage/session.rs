@@ -85,10 +85,11 @@ impl Session {
             return Ok(());
         }
         #[cfg(not(target_os = "wasi"))]
-        for _ in 0..2 {
+        for attempt in 0..2 {
             if self.publish(Transaction::optimistic(&self.base)?)? {
                 return Ok(());
             }
+            Transaction::pause_after_collision(attempt);
         }
         // Under sustained contention finish under the regular writer lock.
         self.publish(Transaction::begin(&self.base)?)?;
