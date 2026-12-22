@@ -9,25 +9,25 @@ enum Goal {
     Lead,
     Range,
 }
-enum Bounds {
+pub(super) enum Bounds {
     Trace,
     Cap(Scalar),
     Interval(Scalar, Scalar),
 }
-fn expression(a: &FunctionArg) -> Result<&Expr> {
+pub(super) fn expression(a: &FunctionArg) -> Result<&Expr> {
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a else {
         return Err("expected positional argument".into());
     };
     Ok(e)
 }
-fn scalar(a: &FunctionArg, fields: &[Field]) -> Result<Scalar> {
+pub(super) fn scalar(a: &FunctionArg, fields: &[Field]) -> Result<Scalar> {
     let e = bind(expression(a)?, fields)?;
     if e.kind(fields) != &Kind::Int {
         return Err("expected integer bound".into());
     }
     Ok(e)
 }
-fn integer(v: &Value) -> Result<i64> {
+pub(super) fn integer(v: &Value) -> Result<i64> {
     if let Int(n) = v {
         Ok(*n)
     } else {
@@ -35,7 +35,7 @@ fn integer(v: &Value) -> Result<i64> {
     }
 }
 impl Bounds {
-    fn limits(&self, row: &Row, n: i64) -> Result<(i64, i64)> {
+    pub(super) fn limits(&self, row: &Row, n: i64) -> Result<(i64, i64)> {
         let (lo, hi) = match self {
             Self::Trace => (n, n),
             Self::Cap(expr) => {

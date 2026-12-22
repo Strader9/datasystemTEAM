@@ -91,6 +91,9 @@ pub(super) fn analyze(
     if group_limit == 0 || max_rows == 0 {
         return Err("group and sort limits must be positive".into());
     }
+    if let Some(request) = linked::Linked::bind(&name, &args.args[2..], group, amount, fields)? {
+        return request.run(store, fields, source, filter, sink, group_limit);
+    }
     if let Some(request) = solve::Request::bind(&name, &args.args[2..], group, amount, fields)? {
         return request.run(store, fields, source, filter, sink, (group_limit, max_rows));
     }

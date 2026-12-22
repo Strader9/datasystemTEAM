@@ -226,6 +226,21 @@ East 的三条记录为 8、−15、2，总额 −5。第三条上下界都为 2
 
 参数与对应的普通函数一致。仅在业务需要每条来源记录计一次时使用。过滤后在选定组内去重，跨组共享的账单仍可能影响其他组，请在模拟事务中检查。所有匹配的原值都要满足各自边界。普通 SOLVE_SUM 继续拒绝可能重复计数的连接。执行计划中的 DistinctSource 显示去重前后的行数和临时写入字节数。
 
+### 跨组共享记录求解
+
+用 [共享账本](scale/shared.sql) 建表，再用 `--simulate` 运行 [联动预演](scale/shared-preview.sql)。同一来源主键在同组只计一次，跨组则同时影响每个所属组。每行使用各次匹配所允许范围的交集，支持有符号整数。
+
+```sql
+SELECT SOLVE_GROUPS(m.team,e.v,e.lo,e.hi,'A',18,'B',21)
+FROM entries e JOIN memberships m ON e.id=m.entry_id;
+```
+
+A 和 B 从 12、15 同时增加 6，只需改一条共享记录。若只指定 A 为 18，查询范围内未指定的组须保持原总额，因此需要在 B 组补偿。换用 `PROJECT_GROUPS` 可查看每组前后总额及改动行数，即使净变化为零也能看到补偿。
+
+`SOLVE_LEAD_ONCE(m.team,e.v,'A',e.lo,e.hi)` 只增加 A 的记录，要求 A 严格领先其余所有组。与对手共享的增量不会缩小双方差距。`PROJECT_LEAD_ONCE` 展示各组结果。
+
+求解先最小化改动主键数，再最小化调整绝对值之和。成员关系固定在筛选后的查询快照，过滤掉的组不受保护。结果仅为建议，修改会改变关联或筛选条件时应在模拟中重新核对。一般情形使用有界动态规划，超过搜索预算会报错，不能据此判断无解。
+
 ### 分析窗口
 
 支持 ROW_NUMBER、RANK、DENSE_RANK、NTILE、LAG、LEAD、FIRST_VALUE、LAST_VALUE，以及 SUM、COUNT、MIN、MAX 的窗口形式。参数使用列名，COUNT 也接受 *。LAG 和 LEAD 的偏移量为非负整数字面量，默认偏移一行，超出分区时返回指定常量或 NULL。NTILE 将余数优先分给前面的桶。

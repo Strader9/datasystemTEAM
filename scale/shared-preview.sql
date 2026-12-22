@@ -1,0 +1,17 @@
+SAVEPOINT base;
+SELECT SOLVE_GROUPS(m.team,e.v,e.lo,e.hi,'A',18) FROM entries e JOIN memberships m ON e.id=m.entry_id;
+SELECT PROJECT_GROUPS(m.team,e.v,e.lo,e.hi,'A',18) FROM entries e JOIN memberships m ON e.id=m.entry_id;
+UPDATE entries SET v=12 WHERE id=1 AND v=10;
+UPDATE entries SET v=6 WHERE id=2 AND v=2;
+UPDATE entries SET v=3 WHERE id=3 AND v=5;
+ASSERT (SELECT SUM(v) FROM entries WHERE id IN (1,2))=18;
+ASSERT (SELECT SUM(v) FROM entries WHERE id IN (1,3))=15;
+ROLLBACK TO base;
+ASSERT (SELECT SUM(v) FROM entries)=26;
+SELECT SOLVE_LEAD_ONCE(m.team,e.v,'A',e.lo,e.hi) FROM entries e JOIN memberships m ON e.id=m.entry_id;
+SELECT PROJECT_LEAD_ONCE(m.team,e.v,'A',e.lo,e.hi) FROM entries e JOIN memberships m ON e.id=m.entry_id;
+UPDATE entries SET v=6 WHERE id=2 AND v=2;
+ASSERT (SELECT SUM(v) FROM entries WHERE id IN (1,2))=16;
+ASSERT (SELECT SUM(v) FROM entries WHERE id IN (1,3))=15;
+ROLLBACK TO base;
+ASSERT (SELECT v FROM entries WHERE id=2)=2;

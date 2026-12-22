@@ -1,6 +1,7 @@
 mod analysis;
 pub(crate) mod assertion;
 mod join_order;
+mod linked;
 mod scenario;
 mod solve;
 mod stability;
@@ -840,6 +841,10 @@ pub fn execute(
                 | "TRACE_SUM_ONCE"
                 | "SOLVE_SUM_ONCE"
                 | "SUM_BOUNDS_ONCE"
+                | "SOLVE_GROUPS"
+                | "PROJECT_GROUPS"
+                | "SOLVE_LEAD_ONCE"
+                | "PROJECT_LEAD_ONCE"
         )
     {
         return stability::analyze(

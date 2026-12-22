@@ -190,3 +190,15 @@ test('overlapping rules count each source primary key once', async () => {
   assert.ok(r.lines.includes('A\t8\t-9\t24\t3\t0\t3\t3'))
   assert.ok(r.lines.includes('2\tA\t5\t2\t7\t20\t20\t1'))
 })
+
+test('shared edits compensate other groups in a private simulation', async () => {
+  const module=await WebAssembly.compile(await readFile(new URL('../dist/engine.wasm',import.meta.url)))
+  const sql=name=>readFile(new URL('../scale/'+name+'.sql',import.meta.url),'utf8')
+  const seed=(await runtime(module,[],['/db'],await sql('shared'))).run()
+  assert.equal(seed.code,0,seed.error)
+  const r=(await runtime(module,seed.files,['--simulate','/db'],await sql('shared-preview'))).run()
+  assert.equal(r.code,0,r.error)
+  assert.ok(r.lines.includes('B\t15\t0\t15\t2'))
+  assert.equal(r.lines.filter(s=>s==='ASSERT OK').length,6)
+  assert.equal(r.files,undefined)
+})
