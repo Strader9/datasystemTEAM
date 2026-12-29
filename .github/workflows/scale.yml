@@ -60,6 +60,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           python3 scale/check-crash.py target/release/datasystem_team 5 22052
+          python3 scale/check-meta.py
           python3 scale/check-gateway.py
           python3 scale/check-isolation.py target/release/datasystem_team
           node scale/check-concurrency.mjs 2

@@ -81,21 +81,23 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Bound telemetry memory even during multi-day runs. Include process startup.
     histogram = [0] * 33
-    worst_us = peak_bytes = measured = 0
+    worst_us = peak_bytes = 0
 
     def timed(fn, *args):
         begin = time.monotonic_ns()
         fn(*args)
         return (time.monotonic_ns() - begin) // 1000
 
-    def p99_upper():
+    def p99_upper(bins):
         count = 0
-        for bits, frequency in enumerate(histogram):
+        total = sum(bins)
+        for bits, frequency in enumerate(bins):
             count += frequency
-            if count * 100 >= measured * 99:
+            if count * 100 >= total * 99:
                 return (1 << bits) - 1
 
-    start = time.monotonic()
+    window = [0] * len(histogram)
+    start = window_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=14) as pool:
         for cycle in range(1, rounds + 1):
             jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read, cycle) for _ in range(4)]
@@ -108,7 +110,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 if elapsed is not None:
                     histogram[elapsed.bit_length()] += 1
                     worst_us = max(worst_us, elapsed)
-                    measured += 1
+                    window[elapsed.bit_length()] += 1
             assert tuple(map(int, run(query).splitlines()[1].split())) == tuple(
                 cycle * x for x in (*totals, -totals[0]))
             if cycle % 10 == 0 or cycle == rounds:
@@ -120,10 +122,14 @@ with tempfile.TemporaryDirectory() as tmp:
                     continue
                 print(cycle, "rounds", 8 * cycle, "writes", 80 * cycle, "snapshots",
                       round(time.monotonic() - start, 2), "seconds",
-                      "writer p99 <=", p99_upper(), "us, max", worst_us, "us",
+                      "writer p99 <=", p99_upper(histogram), "us, max", worst_us, "us",
+                      "window p99 <=", p99_upper(window), "us",
+                      "window writes/s", round(sum(window) / (time.monotonic() - window_start), 1),
                       "crashes", cycle // fault_interval if fault_interval else 0,
                       "verified backups", cycle // backup_interval if backup_interval else 0,
                       "db bytes", size, "sampled peak", peak_bytes, flush=True)
+                window = [0] * len(histogram)
+                window_start = time.monotonic()
     # Let a sole writer reclaim the last interrupted transaction after all readers exit.
     if fault_interval:
         assert run("UPDATE tally SET balance=balance WHERE id=1;") == "UPDATE 1"

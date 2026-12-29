@@ -1,5 +1,7 @@
 """Experimental small-database replication via etcd v3. Only private workspaces may be edited."""
 import base64
+import io
+import itertools
 from contextlib import closing
 import copy
 import sqlite3
@@ -15,6 +17,8 @@ import time
 import threading
 import urllib.request
 import uuid
+
+import stream_meta
 
 
 def enc(data):
@@ -36,7 +40,12 @@ def map_digest(pages):
 class Cluster:
     def __init__(self, config, engine):
         self.serial = threading.Lock()
-        self.unsafe = False
+        self.upload_epoch = None
+        self.delete_uncertain = False
+        self.gc_seconds = config.get("gc_seconds", 300)
+        if type(self.gc_seconds) is not int or self.gc_seconds < 1:
+            raise ValueError("invalid gc_seconds")
+        self._publishing_uncertain = False
         self.gc_index_kib = config.get("gc_index_kib", 1024 * 1024)
         if type(self.gc_index_kib) is not int or not 8 <= self.gc_index_kib <= 2 ** 32:
             raise ValueError("invalid gc_index_kib")
@@ -190,8 +199,14 @@ class Cluster:
             conditions.append(self.compare("head", expected))
         ok = self.put("leader", self.token, conditions, lease)
         if ok:
+            if not renew:
+                self.upload_epoch = self.get("upload-epoch")
             self.renew = time.monotonic() + self.ttl / 3
         return ok
+
+    @property
+    def unsafe(self):
+        return self.delete_uncertain or self._publishing_uncertain
 
     def fence(self):
         if time.monotonic() >= self.renew and not self.acquire(True):
@@ -199,31 +214,36 @@ class Cluster:
         if self.get("leader") != self.token or self.get("head") != self.head:
             raise RuntimeError("stale leader or version")
 
-    def manifest(self, head):
-        record = json.loads(head)
-        if "chunks" not in record:
-            return record
+    def _pieces(self, record):
         prefix = ("wal/" + record["version"] + "/manifest/"
                   if record.get("private_chunks") else "manifest/")
-        raw = bytearray()
         for tag in record["chunks"]:
             part = self.get(prefix + tag)
             if not part or digest(part) != tag:
                 raise ValueError("missing or damaged manifest chunk")
-            raw.extend(part)
-        full = json.loads(raw)
+            yield part
+
+    def manifest(self, head, marks=None):
+        record = json.loads(head)
+        if "chunks" not in record:
+            return record if marks is None else stream_meta.compact([head], marks)
+        parts = self._pieces(record)
+        if marks is not None or "map_sha256" in record:
+            full = stream_meta.compact(parts, marks, restore=marks is None)
+        else:
+            full = json.loads(b"".join(parts))
         if any(full.get(k) != v for k, v in record.items()
                if k not in ("chunks", "private_chunks")):
             raise ValueError("manifest header mismatch")
         return full
 
     def pack(self, record):
-        raw = json.dumps(record, separators=(",", ":")).encode()
-        if len(raw) <= 131072:
-            return raw
+        parts = stream_meta.encoded(record)
+        first = next(parts)
+        if len(first) < 131072:
+            return first
         chunks = []
-        for pos in range(0, len(raw), 131072):
-            part = raw[pos:pos + 131072]
+        for part in itertools.chain((first,), parts):
             tag = digest(part)
             # Only version-private chunks can be retired with the WAL.
             name = ("wal/" + record["version"] + "/manifest/"
@@ -270,25 +290,35 @@ class Cluster:
         return result
 
     def upload_wal(self, version, wal):
-        for offset in range(0, len(wal), 65536):
-            key = f"wal/{version}/{offset}"
-            if not self.put(key, wal[offset:offset+65536], [self.compare(key, None)]):
+        source = io.BytesIO(wal) if isinstance(wal, bytes) else wal
+        signature = hashlib.sha256()
+        size = 0
+        for part in stream_meta.blocks(source):
+            key = f"wal/{version}/{size}"
+            if not self.put(key, part, [self.compare(key, None)]):
                 raise ValueError("duplicate WAL version")
-        return {"bytes": len(wal), "sha256": digest(wal)}
+            signature.update(part)
+            size += len(part)
+        return {"bytes": size, "sha256": signature.hexdigest()}
 
-    def read_wal(self, record):
+    def wal_blocks(self, record):
         if "stream" not in record:
-            return base64.b64decode(record["wal"], validate=True)
+            yield base64.b64decode(record["wal"], validate=True)
+            return
         size = record["stream"]["bytes"]
-        data = bytearray()
+        signature = hashlib.sha256()
         for offset in range(0, size, 65536):
             part = self.get(f"wal/{record['version']}/{offset}")
             if not part or len(part) != min(65536, size - offset):
                 raise ValueError("missing or truncated WAL block")
-            data.extend(part)
-        if digest(data) != record["stream"]["sha256"]:
+            signature.update(part)
+            yield part
+        if signature.hexdigest() != record["stream"]["sha256"]:
             raise ValueError("damaged WAL stream")
-        return bytes(data)
+
+    def read_wal(self, record):
+        return b"".join(self.wal_blocks(record))
+
 
     def advance_history(self, record, writes):
         old = json.loads(self.head) if self.head else {}
@@ -393,21 +423,16 @@ class Cluster:
                 marks.execute("CREATE TABLE live(tag BLOB PRIMARY KEY) WITHOUT ROWID")
 
                 def mark(head):
-                    record = view.manifest(head)
-                    log = json.loads(view.read_wal(record)[8:])
-                    if map_digest(record["pages"]) != record["map_sha256"]:
-                        raise ValueError("damaged page map")
+                    record = view.manifest(head, marks)
+                    log, _ = stream_meta.wal_info(view.wal_blocks(record))
                     if log["files"].keys() != record["pages"].keys():
                         raise ValueError("incomplete page map")
                     if not re.fullmatch("[a-f0-9]{32}", record["version"]):
                         raise ValueError("invalid version")
                     marks.execute("INSERT INTO live VALUES (?)", (bytes.fromhex(record["version"]),))
-                    for name, ids in record["pages"].items():
-                        if (len(ids) != (log["files"][name]["len"] + 4095) // 4096
-                                or any(not re.fullmatch("[a-f0-9]{64}", tag) for tag in ids)):
+                    for name, count in record["pages"].items():
+                        if count != log["files"][name]["pages"]:
                             raise ValueError("invalid page references")
-                        marks.executemany("INSERT OR IGNORE INTO live VALUES (?)",
-                                          ((bytes.fromhex(tag),) for tag in ids))
                     marks.commit()
 
                 for head in view.retained():
@@ -426,6 +451,7 @@ class Cluster:
     def _sweep(self, view, marks, counts, dry_run, mark):
         batch = []
         counts["caught_up"] = 0
+        deadline = time.monotonic() + self.gc_seconds
 
         def catch_up():
             target = self.head
@@ -434,7 +460,7 @@ class Cluster:
             # A successor may reference a previously orphaned page. Keep the
             # old marks too and recheck pending deletes after marking each link.
             while view.head != target:
-                if counts["caught_up"] >= 16 or view.expired(view.head, target):
+                if time.monotonic() >= deadline or view.expired(view.head, target):
                     raise RuntimeError("collection superseded")
                 child = view.next_commit(target)
                 if json.loads(child).get("parent") != digest(view.head):
@@ -457,16 +483,19 @@ class Cluster:
             checks.extend(dict(key=self.key(name), target="MOD", result="EQUAL", mod_revision=rev)
                           for name, rev in batch)
             deletes = [dict(request_delete_range=dict(key=self.key(name))) for name, _ in batch]
+            # Capture the completed upload epoch, then release the mutex BEFORE
+            # sending deletes. A racing writer changes the epoch before page reuse.
             with self.serial:
                 if self.unsafe or self.head != view.head:
                     raise RuntimeError("collection superseded")
-                # Serialize one delete transaction with upload. A lost response
-                # poisons this writer until takeover, even after the task exits.
-                self.unsafe = True
-                ok = self.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded")
-                self.unsafe = False
-                if not ok:
-                    raise RuntimeError("collection fenced")
+                checks.append(self.compare("upload-epoch", self.upload_epoch))
+            try:
+                ok = view.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded")
+            except Exception:
+                self.delete_uncertain = True
+                raise
+            if not ok:
+                raise RuntimeError("collection fenced")
             batch.clear()
 
         for prefix, pattern, counter in (
@@ -495,17 +524,24 @@ class Cluster:
 
     def _publish(self, db):
         subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
-        wal = (db / "commit.wal").read_bytes()
-        if self.previous and self.previous.get("wal") == enc(wal):
+        with (db / "commit.wal").open("rb") as source:
+            log, signature = stream_meta.wal_info(stream_meta.blocks(source))
+        if self.previous and self.previous["signature"] == signature:
             self.fence()
             return
-        log = json.loads(wal[8:])
+        # Even a delayed deletion from an earlier sweep must fail its CAS
+        # before we rely on the presence of a staged or previously orphaned page.
+        epoch = uuid.uuid4().hex.encode()
+        if not self.put("upload-epoch", epoch, [self.compare("leader", self.token),
+                                                self.compare("head", self.head)]):
+            raise RuntimeError("publication fenced")
+        self.upload_epoch = epoch
         redo = db / log["generation"].replace(".generation-", ".redo-")
         known = {key for keys in self.previous["pages"].values() for key in keys} if self.previous else set()
         pages = {}
         pending = {}
         self.uploaded = 0
-        for name in log["files"]:
+        for name in sorted(log["files"]):
             ids = pages[name] = []
             with (redo / name).open("rb") as f:
                 while block := f.read(4096):
@@ -527,11 +563,15 @@ class Cluster:
         self.advance_history(record, writes)
         if record.get("gc_root") or "track_from" in record:
             record["map_sha256"] = map_digest(pages)
-        record["stream"] = self.upload_wal(version, wal)
+        with (db / "commit.wal").open("rb") as source:
+            record["stream"] = self.upload_wal(version, source)
+        if record["stream"]["sha256"] != signature:
+            raise ValueError("WAL changed during upload")
         head = self.pack(record)
         if len(head) > 400000:
             raise ValueError("experimental cluster manifest limit")
-        conditions = [self.compare("leader", self.token), self.compare("head", self.head)]
+        conditions = [self.compare("leader", self.token), self.compare("head", self.head),
+                      self.compare("upload-epoch", epoch)]
         writes.append({"request_put": {"key": self.key("head"), "value": enc(head)}})
         if not parent and record.get("gc_root"):
             writes.append(dict(request_put=dict(key=self.key("gc-floor"), value=enc(head))))
@@ -539,7 +579,7 @@ class Cluster:
             link = "next/" + parent
             conditions.append(self.compare(link, None))
             writes.append({"request_put": {"key": self.key(link), "value": enc(head)}})
-        self.unsafe = True
+        self._publishing_uncertain = True
         try:
             committed = self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded")
         except (OSError, http.client.HTTPException, json.JSONDecodeError):
@@ -547,24 +587,30 @@ class Cluster:
             if self.get("head") != head or self.get("leader") != self.token:
                 raise
             committed = True
-        self.unsafe = False
+        self._publishing_uncertain = False
         if not committed:
             raise RuntimeError("publication fenced")
         self.head = head
-        self.previous = dict(record, wal=enc(wal))
+        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature)
 
     def restore(self, db, head, prior=None):
         record = self.manifest(head)
         self.fetched = self.reused = self.linked = 0
         old = {}
         if prior and self.previous:
-            old_log = json.loads(base64.b64decode(self.previous["wal"])[8:])
+            old_log = self.previous
             src = prior / old_log["generation"].replace(".generation-", ".redo-")
             for name, ids in self.previous["pages"].items():
                 for i, key in enumerate(ids):
                     old[key] = (src / name, i * 4096)
-        wal = self.read_wal(record)
-        log = json.loads(wal[8:])
+        db.mkdir(parents=True, exist_ok=True)
+        pending_wal = db / ".receiving-wal"
+        with pending_wal.open("xb") as out:
+            def receive():
+                for part in self.wal_blocks(record):
+                    out.write(part)
+                    yield part
+            log, signature = stream_meta.wal_info(receive())
         if not re.fullmatch(r"\.generation-[A-Za-z0-9]+", log["generation"]):
             raise ValueError("invalid generation")
         redo = db / log["generation"].replace(".generation-", ".redo-")
@@ -616,8 +662,8 @@ class Cluster:
                     if not page or digest(page) != key:
                         raise ValueError("missing or corrupt replica page")
                     out.write(page)
-        (db / "commit.wal").write_bytes(wal)
+        pending_wal.replace(db / "commit.wal")
         for mode in ("--recover", "--verify"):
             subprocess.run([self.engine, mode, db], check=True, stdout=subprocess.DEVNULL)
         self.head = head
-        self.previous = dict(record, wal=enc(wal))
+        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature)

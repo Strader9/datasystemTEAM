@@ -147,6 +147,73 @@ def exercise(engine, root, config):
     latest = root / "concurrent"
     Cluster(cfg, engine).restore(latest, active.head)
     assert sql(latest, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == b"99"
+    # Force a delayed delete to arrive after the next writer has reused an
+    # orphan page but before the new head exists. Head comparison alone fails here.
+    sql(db, "INSERT INTO journal VALUES(1000);")
+    active.pack = interrupt
+    try:
+        active.publish(db)
+    except InterruptedError:
+        pass
+    active.pack = pack
+    assert active.collect()["pages"] > 0
+    deleting, staged, release_delete, release_write = [threading.Event() for _ in range(4)]
+    transport = active.call
+
+    def delay_delete(route, body):
+        if any("request_delete_range" in op for op in body.get("success", [])):
+            deleting.set()
+            assert release_delete.wait(15)
+        return transport(route, body)
+
+    def delay_head(record):
+        staged.set()
+        assert release_write.wait(15)
+        return pack(record)
+
+    active.call, active.pack = delay_delete, delay_head
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(active.collect, dry_run=False)
+        assert deleting.wait(10)
+        writer = pool.submit(active.publish, db)
+        try:
+            assert staged.wait(8)
+            release_delete.set()
+            try:
+                pending.result(timeout=8)
+            except RuntimeError as error:
+                assert "fenced" in str(error)
+            else:
+                raise AssertionError("late delete passed upload fence")
+        finally:
+            release_delete.set()
+            release_write.set()
+        writer.result(timeout=10)
+    active.call, active.pack = transport, pack
+    cold = root / "post-race"
+    Cluster(cfg, engine).restore(cold, active.head)
+    assert sql(cold, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == b"1000"
+
+    # Backlog larger than the old 16-link limit.
+    long_cfg = dict(cfg, name="catchup", history_limit=32, ttl=60)
+    busy = Cluster(long_cfg, engine)
+    assert busy.acquire()
+    busy.publish(db)
+    inventory = busy.inventory
+
+    def backlog(prefix):
+        if prefix == "page":
+            for i in range(24):
+                sql(db, f"INSERT INTO journal VALUES({2000+i});")
+                busy.publish(db)
+        yield from inventory(prefix)
+
+    busy.inventory = backlog
+    assert busy.collect(dry_run=False)["caught_up"] == 24
+    rolled = root / "caught-up"
+    Cluster(long_cfg, engine).restore(rolled, busy.head)
+    assert sql(rolled, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == b"2023"
+    print("delayed delete fenced during upload, 24 successors verified", flush=True)
     assert active.put("gc-floor", b"broken", [])
     try:
         active.collect(dry_run=False)
@@ -172,7 +239,7 @@ def exercise(engine, root, config):
     legacy.pack = old_pack
     legacy.gc_interval = 1
     for i in range(3):
-        sql(db, f"INSERT INTO journal VALUES({200+i});")
+        sql(db, f"INSERT INTO journal VALUES({3000+i});")
         legacy.publish(db)
         if i < 2:
             assert not legacy.get("gc-floor")
@@ -185,7 +252,7 @@ def exercise(engine, root, config):
     for i, retained in enumerate(legacy.retained()):
         path = root / f"upgrade-{i}"
         Cluster(dict(cfg, name="upgrade"), engine).restore(path, retained)
-        assert sql(path, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == str(200+i).encode()
+        assert sql(path, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == str(3000+i).encode()
     assert legacy.put("next/" + "0" * 64, b"unknown", [])
     try:
         legacy.collect(dry_run=False)

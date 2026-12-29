@@ -61,6 +61,8 @@ with tempfile.TemporaryDirectory() as temp:
             raise AssertionError("duplicate member accepted")
         from check_gc import exercise as exercise_gc
         exercise_gc(engine, root, cfg)
+        if not a.acquire(True):
+            assert a.acquire()
         if len(sys.argv) > 3:
             from real_cluster import exercise
             exercise(engine, root, cfg, Path(sys.argv[3]))
