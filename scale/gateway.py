@@ -1,5 +1,6 @@
 """Linux local active/passive request service. Use a dedicated service account."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -68,20 +69,36 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
         refresh()
         interval = cluster.gc_interval if cluster else 0
         if interval and not json.loads(cluster.head).get("gc_root"):
-            audit("collection_disabled", reason="untracked history")
-            interval = 0
+            audit("collection_waiting", reason="untracked history")
+        task = None
 
         def maintain():
-            nonlocal next_gc
-            audit("collection", **cluster.collect(dry_run=False))
-            next_gc = time.monotonic() + interval
+            nonlocal next_gc, task
+            if task is not None:
+                if not task.done():
+                    return
+                try:
+                    outcome = task.result()
+                except Exception as error:
+                    audit("collection_aborted", reason=type(error).__name__)
+                    if cluster.unsafe:
+                        raise
+                else:
+                    audit("collection", **outcome)
+                task = None
+                next_gc = time.monotonic() + interval
+            if time.monotonic() >= next_gc:
+                if json.loads(cluster.head).get("gc_root"):
+                    task = worker.submit(cluster.collect, dry_run=False)
+                else:
+                    next_gc = time.monotonic() + interval
 
         endpoint = state / "scale.sock"
         if endpoint.exists():
             if not stat.S_ISSOCK(endpoint.lstat().st_mode):
                 raise ValueError("unexpected endpoint file")
             endpoint.unlink()
-        with socket.socket(socket.AF_UNIX) as listener:
+        with ThreadPoolExecutor(max_workers=1) as worker, socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(endpoint))
             endpoint.chmod(0o660)
             listener.listen(32)
@@ -89,14 +106,11 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             audit("ready")
             while True:
                 refresh()
-                # Prefer idle time, but a continuously busy socket cannot starve cleanup.
-                if interval and time.monotonic() >= next_gc + interval:
+                if interval:
                     maintain()
                 try:
                     conn, _ = listener.accept()
                 except socket.timeout:
-                    if interval and time.monotonic() >= next_gc:
-                        maintain()
                     continue
                 with conn:
                     conn.settimeout(5)

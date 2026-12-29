@@ -1,5 +1,9 @@
 """Experimental small-database replication via etcd v3. Only private workspaces may be edited."""
 import base64
+from contextlib import closing
+import copy
+import sqlite3
+import tempfile
 import hashlib
 import http.client
 import json
@@ -21,10 +25,21 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def map_digest(pages):
+    # Preserve the existing JSON representation without a second full byte buffer.
+    checksum = hashlib.sha256()
+    for piece in json.JSONEncoder(sort_keys=True).iterencode(pages):
+        checksum.update(piece.encode())
+    return checksum.hexdigest()
+
+
 class Cluster:
     def __init__(self, config, engine):
         self.serial = threading.Lock()
         self.unsafe = False
+        self.gc_index_kib = config.get("gc_index_kib", 1024 * 1024)
+        if type(self.gc_index_kib) is not int or not 8 <= self.gc_index_kib <= 2 ** 32:
+            raise ValueError("invalid gc_index_kib")
         self.gc_interval = config.get("gc_interval", 0)
         if type(self.gc_interval) is not int or self.gc_interval < 0:
             raise ValueError("invalid gc_interval")
@@ -293,6 +308,10 @@ class Cluster:
         if "id" not in floor:
             floor = dict(seq=0, id=record["parent"], version=old["version"])
         seq = old["seq"] + 1
+        if not old.get("gc_root") and (self.gc_interval or "track_from" in old):
+            # Never guess an old floor. Wait for an entire new window of verified
+            # maps, and install the first new root in the normal publication CAS.
+            record["track_from"] = old.get("track_from", seq)
         if seq - floor["seq"] > limit:
             link = "next/" + floor["id"]
             successor = self.get(link)
@@ -301,6 +320,10 @@ class Cluster:
                     or step.get("seq") != floor["seq"] + 1
                     or not re.fullmatch("[0-9a-f]{32}", floor["version"])):
                 raise ValueError("broken retention chain")
+            if ("track_from" in record and step["seq"] >= record["track_from"]
+                    and step.get("map_sha256")):
+                record["gc_root"] = True
+                del record["track_from"]
             if record.get("gc_root"):
                 writes.append(dict(request_put=dict(key=self.key("gc-floor"), value=enc(successor))))
             prefix = "wal/" + floor["version"]
@@ -350,59 +373,119 @@ class Cluster:
             start = enc(raw + b"\x00")
 
     def collect(self, *, dry_run=True):
+        # A detached reader never renews a stale lease or changes endpoint order
+        # for foreground requests. No database or network I/O under the snapshot lock.
         with self.serial:
             if self.unsafe:
                 raise RuntimeError("discard uncertain collector")
-            self.fence()
-            pages, versions = set(), set()
-            for head in self.retained():
-                record = self.manifest(head)
-                log = json.loads(self.read_wal(record)[8:])
-                if digest(json.dumps(record["pages"], sort_keys=True).encode()) != record["map_sha256"]:
-                    raise ValueError("damaged page map")
-                if set(log["files"]) != set(record["pages"]):
-                    raise ValueError("incomplete page map")
-                versions.add(record["version"])
-                for name, ids in record["pages"].items():
-                    if (len(ids) != (log["files"][name]["len"] + 4095) // 4096
-                            or any(not re.fullmatch("[a-f0-9]{64}", tag) for tag in ids)):
-                        raise ValueError("invalid page references")
-                    pages.update(ids)
-            counts = dict(versions=len(versions), live_pages=len(pages), pages=0, objects=0)
-            batch = []
+            view = copy.copy(self)
+            view.renew = float("inf")
+        if not view.head:
+            raise ValueError("no committed head")
+        view.fence()
+        with tempfile.TemporaryDirectory(prefix="scale-mark-") as scratch:
+            with closing(sqlite3.connect(str(Path(scratch) / "marks.db"))) as marks:
+                marks.execute("PRAGMA page_size=4096")
+                marks.execute(f"PRAGMA max_page_count={self.gc_index_kib // 4}")
+                marks.execute("PRAGMA cache_size=-2048")
+                marks.execute("PRAGMA mmap_size=0")
+                marks.execute("PRAGMA journal_mode=OFF")
+                marks.execute("CREATE TABLE live(tag BLOB PRIMARY KEY) WITHOUT ROWID")
 
-            def sweep():
-                if not batch or dry_run:
-                    batch.clear()
-                    return
-                checks = [self.compare("leader", self.token), self.compare("head", self.head)]
-                checks.extend(dict(key=self.key(name), target="MOD", result="EQUAL", mod_revision=rev)
-                              for name, rev in batch)
-                deletes = [dict(request_delete_range=dict(key=self.key(name))) for name, _ in batch]
-                # An uncertain delete must not race a later upload under this token.
-                self.unsafe = True
-                if not self.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded"):
-                    raise RuntimeError("collection fenced")
-                self.unsafe = False
+                def mark(head):
+                    record = view.manifest(head)
+                    log = json.loads(view.read_wal(record)[8:])
+                    if map_digest(record["pages"]) != record["map_sha256"]:
+                        raise ValueError("damaged page map")
+                    if log["files"].keys() != record["pages"].keys():
+                        raise ValueError("incomplete page map")
+                    if not re.fullmatch("[a-f0-9]{32}", record["version"]):
+                        raise ValueError("invalid version")
+                    marks.execute("INSERT INTO live VALUES (?)", (bytes.fromhex(record["version"]),))
+                    for name, ids in record["pages"].items():
+                        if (len(ids) != (log["files"][name]["len"] + 4095) // 4096
+                                or any(not re.fullmatch("[a-f0-9]{64}", tag) for tag in ids)):
+                            raise ValueError("invalid page references")
+                        marks.executemany("INSERT OR IGNORE INTO live VALUES (?)",
+                                          ((bytes.fromhex(tag),) for tag in ids))
+                    marks.commit()
+
+                for head in view.retained():
+                    mark(head)
+                versions, pages = marks.execute(
+                    "SELECT sum(length(tag)=16),sum(length(tag)=32) FROM live").fetchone()
+                links = view.call("kv/range", dict(key=view.key("next/"), range_end=view.key("next0"),
+                                                  count_only=True))
+                if int(links.get("count", 0)) != versions - 1:
+                    raise ValueError("untracked history links")
+                index_bytes = marks.execute("PRAGMA page_count").fetchone()[0] * 4096
+                counts = dict(versions=versions, live_pages=pages, pages=0, objects=0,
+                              index_bytes=index_bytes)
+                return self._sweep(view, marks, counts, dry_run, mark)
+
+    def _sweep(self, view, marks, counts, dry_run, mark):
+        batch = []
+        counts["caught_up"] = 0
+
+        def catch_up():
+            target = self.head
+            if target == view.head:
+                return
+            # A successor may reference a previously orphaned page. Keep the
+            # old marks too and recheck pending deletes after marking each link.
+            while view.head != target:
+                if counts["caught_up"] >= 16 or view.expired(view.head, target):
+                    raise RuntimeError("collection superseded")
+                child = view.next_commit(target)
+                if json.loads(child).get("parent") != digest(view.head):
+                    raise RuntimeError("collection superseded")
+                mark(child)
+                view.head = child
+                counts["caught_up"] += 1
+            for name, revision in batch.copy():
+                tag = bytes.fromhex(name.split("/")[1])
+                if marks.execute("SELECT 1 FROM live WHERE tag=?", (tag,)).fetchone():
+                    batch.remove((name, revision))
+                    counts["pages" if name.startswith("page/") else "objects"] -= 1
+
+        def flush():
+            catch_up()
+            if not batch or dry_run:
                 batch.clear()
+                return
+            checks = [self.compare("leader", view.token), self.compare("head", view.head)]
+            checks.extend(dict(key=self.key(name), target="MOD", result="EQUAL", mod_revision=rev)
+                          for name, rev in batch)
+            deletes = [dict(request_delete_range=dict(key=self.key(name))) for name, _ in batch]
+            with self.serial:
+                if self.unsafe or self.head != view.head:
+                    raise RuntimeError("collection superseded")
+                # Serialize one delete transaction with upload. A lost response
+                # poisons this writer until takeover, even after the task exits.
+                self.unsafe = True
+                ok = self.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded")
+                self.unsafe = False
+                if not ok:
+                    raise RuntimeError("collection fenced")
+            batch.clear()
 
-            for prefix in ("page", "wal"):
-                for name, revision in self.inventory(prefix):
-                    if prefix == "page":
-                        if not re.fullmatch("page/[a-f0-9]{64}", name) or name[5:] in pages:
-                            continue
-                        counts["pages"] += 1
-                    else:
-                        match = re.fullmatch(r"wal/([a-f0-9]{32})/(?:[0-9]+|manifest/[a-f0-9]{64})", name)
-                        if not match or match[1] in versions:
-                            continue
-                        counts["objects"] += 1
-                    batch.append((name, revision))
-                    if len(batch) == 48:
-                        sweep()
-            sweep()
-            self.fence()
-            return counts
+        for prefix, pattern, counter in (
+                ("page", r"page/([a-f0-9]{64})", "pages"),
+                ("wal", r"wal/([a-f0-9]{32})/(?:[0-9]+|manifest/[a-f0-9]{64})", "objects")):
+            for name, revision in view.inventory(prefix):
+                catch_up()
+                match = re.fullmatch(pattern, name)
+                if not match or marks.execute("SELECT 1 FROM live WHERE tag=?",
+                                              (bytes.fromhex(match[1]),)).fetchone():
+                    continue
+                counts[counter] += 1
+                batch.append((name, revision))
+                if len(batch) == 48:
+                    flush()
+        flush()
+        view.fence()
+        counts["index_bytes"] = marks.execute("PRAGMA page_count").fetchone()[0] * 4096
+        return counts
 
     def publish(self, db):
         with self.serial:
@@ -442,8 +525,8 @@ class Cluster:
         record = dict(version=version, parent=parent, pages=pages)
         writes = []
         self.advance_history(record, writes)
-        if record.get("gc_root"):
-            record["map_sha256"] = digest(json.dumps(pages, sort_keys=True).encode())
+        if record.get("gc_root") or "track_from" in record:
+            record["map_sha256"] = map_digest(pages)
         record["stream"] = self.upload_wal(version, wal)
         head = self.pack(record)
         if len(head) > 400000:

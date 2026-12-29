@@ -17,7 +17,8 @@ source = Path("target/uci-wine.zip").read_bytes()
 assert hashlib.sha256(source).hexdigest() == "3ed56667f4b828242bd732d7d1dd7f2861e54432239d7fa63877014cbb0304d4"
 rounds = int(sys.argv[2])
 fault_interval = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-assert rounds > 0 and fault_interval >= 0
+backup_interval = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+assert rounds > 0 and min(fault_interval, backup_interval) >= 0
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     engine = shutil.copy(sys.argv[1], root / Path(sys.argv[1]).name)
@@ -57,16 +58,26 @@ with tempfile.TemporaryDirectory() as tmp:
                                 capture_output=True, timeout=120)
         assert result.returncode == 86, (cycle, result.stderr)
 
-    def read(cycle):
+    def verify_snapshot(cycle, lines, expected):
         base = tuple((cycle - 1) * x for x in totals)
-        lines = run(query * 20).splitlines()
-        assert len(lines) == 40
+        assert len(lines) == expected * 2
         last = 0
         for line in lines[1::2]:
             n, q, ph, balance = map(int, line.split())
             assert n == -balance and n >= last and 0 <= q <= 10*n and 0 <= ph <= 500*n
             assert (n - base[0], q - base[1], ph - base[2]) in subsets, (cycle, line)
             last = n
+
+    def read(cycle):
+        verify_snapshot(cycle, run(query * 20).splitlines(), 20)
+
+    def backup(cycle):
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            dest = Path(scratch) / "backup"
+            for args in (("--backup", db, dest), ("--verify", dest / "db")):
+                subprocess.run([engine, *args], check=True, stdout=subprocess.DEVNULL, timeout=120)
+            rows = subprocess.check_output([engine, dest / "db"], input=query, text=True, timeout=120)
+            verify_snapshot(cycle, rows.splitlines(), 1)
 
     # Bound telemetry memory even during multi-day runs. Include process startup.
     histogram = [0] * 33
@@ -85,11 +96,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 return (1 << bits) - 1
 
     start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=13) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         for cycle in range(1, rounds + 1):
             jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read, cycle) for _ in range(4)]
             if fault_interval and cycle % fault_interval == 0:
                 jobs.insert(0, pool.submit(interrupted, cycle))
+            if backup_interval and cycle % backup_interval == 0:
+                jobs.append(pool.submit(backup, cycle))
             for job in jobs:
                 elapsed = job.result()
                 if elapsed is not None:
@@ -109,6 +122,7 @@ with tempfile.TemporaryDirectory() as tmp:
                       round(time.monotonic() - start, 2), "seconds",
                       "writer p99 <=", p99_upper(), "us, max", worst_us, "us",
                       "crashes", cycle // fault_interval if fault_interval else 0,
+                      "verified backups", cycle // backup_interval if backup_interval else 0,
                       "db bytes", size, "sampled peak", peak_bytes, flush=True)
     # Let a sole writer reclaim the last interrupted transaction after all readers exit.
     if fault_interval:

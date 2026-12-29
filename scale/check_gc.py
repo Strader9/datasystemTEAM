@@ -1,5 +1,6 @@
 """Exercise interrupted mark/sweep in a disposable etcd namespace."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import subprocess
 import threading
 from cluster import Cluster, digest
@@ -70,9 +71,10 @@ def exercise(engine, root, config):
     else:
         raise AssertionError("uncertain collector published")
 
-    def takeover(previous):
-        node = Cluster(cfg, engine)
-        node.head = previous.head
+    def takeover(previous, options=cfg):
+        node = Cluster(options, engine)
+        node.head = node.get("head")
+        assert node.head == previous.head
         # Expire only this test's leader key without waiting for its TTL.
         reply = call("kv/txn", dict(compare=[node.compare("leader", previous.token)],
                      success=[dict(request_delete_range=dict(key=node.key("leader")))]))
@@ -106,14 +108,25 @@ def exercise(engine, root, config):
         Cluster(cfg, engine).restore(target, head)
         assert sql(target, "SELECT id FROM journal ORDER BY id;").splitlines() == [
             b"id", *(str(i).encode() for i in range(n))]
-    # Pause a sweep after marking. A competing publisher must wait until it finishes.
+    # Stage unreferenced pages that the next publication will reuse. Pause
+    # after the inventory has queued them, before any delete is sent.
+    pack = active.pack
+    active.pack = interrupt
+    try:
+        active.publish(db)
+    except InterruptedError:
+        pass
+    finally:
+        active.pack = pack
+    assert 0 < active.collect()["pages"] < 48
     entered, resume, started = threading.Event(), threading.Event(), threading.Event()
     inventory = active.inventory
 
     def paused(prefix):
-        entered.set()
-        assert resume.wait(10)
         yield from inventory(prefix)
+        if prefix == "page":
+            entered.set()
+            assert resume.wait(10)
 
     def publish():
         started.set()
@@ -124,10 +137,11 @@ def exercise(engine, root, config):
         sweeping = pool.submit(active.collect, dry_run=False)
         assert entered.wait(10)
         writing = pool.submit(publish)
-        assert started.wait(10) and active.serial.locked() and not writing.done()
+        assert started.wait(10)
+        writing.result(timeout=8)
         resume.set()
-        sweeping.result(timeout=30)
-        writing.result(timeout=30)
+        outcome = sweeping.result(timeout=30)
+        assert outcome["caught_up"] == 1 and outcome["pages"] == 0
     active.inventory = inventory
     active.collect(dry_run=False)
     latest = root / "concurrent"
@@ -140,4 +154,44 @@ def exercise(engine, root, config):
         pass
     else:
         raise AssertionError("collected with corrupt root")
+    # Reproduce an older bounded history with no gc-floor or map fingerprints.
+    legacy = Cluster(dict(cfg, name="upgrade"), engine)
+    assert legacy.acquire()
+    old_pack = legacy.pack
+
+    def legacy_pack(record):
+        record.pop("gc_root", None)
+        record.pop("map_sha256", None)
+        return old_pack(record)
+
+    legacy.pack = legacy_pack
+    for i in range(3):
+        sql(db, f"INSERT INTO journal VALUES({100+i});")
+        legacy.publish(db)
+    assert not legacy.get("gc-floor")
+    legacy.pack = old_pack
+    legacy.gc_interval = 1
+    for i in range(3):
+        sql(db, f"INSERT INTO journal VALUES({200+i});")
+        legacy.publish(db)
+        if i < 2:
+            assert not legacy.get("gc-floor")
+            assert not json.loads(legacy.head).get("gc_root")
+        if i == 0:
+            # Restart after one upgrade publication. Resume from the committed head.
+            legacy = takeover(legacy, dict(cfg, name="upgrade", gc_interval=1))
+    assert legacy.get("gc-floor")
+    assert legacy.collect(dry_run=False)["versions"] == 3
+    for i, retained in enumerate(legacy.retained()):
+        path = root / f"upgrade-{i}"
+        Cluster(dict(cfg, name="upgrade"), engine).restore(path, retained)
+        assert sql(path, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == str(200+i).encode()
+    assert legacy.put("next/" + "0" * 64, b"unknown", [])
+    try:
+        legacy.collect(dry_run=False)
+    except ValueError as error:
+        assert "untracked" in str(error)
+    else:
+        raise AssertionError("ignored extra history link")
+    print("legacy retention rollover, restart and unknown-link refusal OK", flush=True)
     print("collection interrupted, fenced and resumed", preview, flush=True)

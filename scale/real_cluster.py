@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 from zipfile import ZipFile
 
 from cluster import Cluster
@@ -76,7 +77,19 @@ def exercise(engine, root, config, retail):
     assert replica.next_commit(primary.head) == primary.head
     assert history.next_commit(primary.head) == primary.head
     print("expired manifest removed, both catch-up paths OK", flush=True)
+    budget = primary.gc_index_kib
+    primary.gc_index_kib = 8
+    try:
+        primary.collect(dry_run=False)
+    except sqlite3.OperationalError as error:
+        assert error.sqlite_errorcode == sqlite3.SQLITE_FULL
+    else:
+        raise AssertionError("mark index exceeded quota")
+    finally:
+        primary.gc_index_kib = budget
+    primary.fence()
     preview = primary.collect()
+    assert preview["index_bytes"] > 8192
     assert preview["pages"] > 0, preview
     assert preview["versions"] == 6 and preview["live_pages"] > 5000
     assert primary.collect(dry_run=False) == preview
