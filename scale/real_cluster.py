@@ -13,7 +13,7 @@ from cluster import Cluster
 
 def exercise(engine, root, config, retail):
     source = root / "source"
-    cfg = dict(config, name="real", ttl=60)
+    cfg = dict(config, name="real", ttl=60, history_limit=5)
     primary, replica = Cluster(cfg, engine), Cluster(cfg, engine)
 
     def run(*args, sql=""):
@@ -64,6 +64,16 @@ def exercise(engine, root, config, retail):
         assert history.head != primary.head
         history.head = history.next_commit(primary.head)
     assert history.head == primary.head
+    first = json.loads(replica.head)
+    assert first["private_chunks"]
+    prefix = "wal/" + first["version"] + "/manifest/"
+    assert primary.get(prefix + first["chunks"][0])
+    run(source, sql="INSERT INTO dailychecks VALUES(6,0);")
+    primary.publish(source)
+    assert all(primary.get(prefix + tag) is None for tag in first["chunks"])
+    assert replica.next_commit(primary.head) == primary.head
+    assert history.next_commit(primary.head) == primary.head
+    print("expired manifest removed, both catch-up paths OK", flush=True)
     new = root / "updated"
     replica.restore(new, replica.get("head"), old)
     assert replica.reused > 5000 and 0 < replica.fetched < 30

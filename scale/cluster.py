@@ -182,13 +182,19 @@ class Cluster:
         record = json.loads(head)
         if "chunks" not in record:
             return record
+        prefix = ("wal/" + record["version"] + "/manifest/"
+                  if record.get("private_chunks") else "manifest/")
         raw = bytearray()
         for tag in record["chunks"]:
-            part = self.get("manifest/" + tag)
+            part = self.get(prefix + tag)
             if not part or digest(part) != tag:
                 raise ValueError("missing or damaged manifest chunk")
             raw.extend(part)
-        return json.loads(raw)
+        full = json.loads(raw)
+        if any(full.get(k) != v for k, v in record.items()
+               if k not in ("chunks", "private_chunks")):
+            raise ValueError("manifest header mismatch")
+        return full
 
     def pack(self, record):
         raw = json.dumps(record, separators=(",", ":")).encode()
@@ -198,11 +204,15 @@ class Cluster:
         for pos in range(0, len(raw), 131072):
             part = raw[pos:pos + 131072]
             tag = digest(part)
-            name = "manifest/" + tag
+            # Only version-private chunks can be retired with the WAL.
+            name = ("wal/" + record["version"] + "/manifest/"
+                    if "lineage" in record else "manifest/") + tag
             if not self.put(name, part, [self.compare(name, None)]) and self.get(name) != part:
                 raise ValueError("manifest collision")
             chunks.append(tag)
         stub = {k: v for k, v in record.items() if k not in ("pages", "wal", "stream")}
+        if "lineage" in record:
+            stub["private_chunks"] = True
         return json.dumps(dict(stub, chunks=chunks)).encode()
 
     def upload_batch(self, pending):
@@ -330,7 +340,14 @@ class Cluster:
             link = "next/" + parent
             conditions.append(self.compare(link, None))
             writes.append({"request_put": {"key": self.key(link), "value": enc(head)}})
-        if not self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded"):
+        try:
+            committed = self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded")
+        except (OSError, http.client.HTTPException, json.JSONDecodeError):
+            # Never retry publication. The random version identifies this exact attempt.
+            if self.get("head") != head or self.get("leader") != self.token:
+                raise
+            committed = True
+        if not committed:
             raise RuntimeError("publication fenced")
         self.head = head
         self.previous = dict(record, wal=enc(wal))

@@ -96,7 +96,22 @@ with tempfile.TemporaryDirectory() as temp:
         first, revision = b.latest()
         b.restore(baseline, first)
         sql(db, "INSERT INTO t VALUES(2);")
-        a.publish(db)
+        original = a.call
+        attempts = []
+        def drop_ack(route, body):
+            result = original(route, body)
+            if route == "kv/txn" and any(
+                    op.get("request_put", {}).get("key") == a.key("head")
+                    for op in body["success"]):
+                attempts.append(result["succeeded"])
+                raise ConnectionResetError("injected lost publication acknowledgement")
+            return result
+        a.call = drop_ack
+        try:
+            a.publish(db)
+        finally:
+            a.call = original
+        assert attempts == [True] and a.head == b.get("head")
         total = sum(map(len, json.loads(a.head)["pages"].values()))
         assert 0 < a.uploaded < total
         print("incremental", a.uploaded, "of", total, flush=True)
