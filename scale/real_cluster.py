@@ -35,6 +35,7 @@ def exercise(engine, root, config, retail):
     grouped = "SELECT dteday,SUM(cnt) AS n FROM rides GROUP BY dteday ORDER BY dteday;"
     totals = "SELECT COUNT(*) AS n,SUM(qty) AS units,SUM(price4*qty) AS net FROM sales;"
     expected = run(source, sql=totals)
+    run("--scrub", source)
     assert primary.acquire()
     primary.publish(source)
     assert "chunks" in json.loads(primary.head)
@@ -53,6 +54,8 @@ def exercise(engine, root, config, retail):
         byte = f.read(1)
         f.seek(0)
         f.write(bytes([byte[0] ^ 1]))
+    failed = subprocess.run([engine, "--scrub", old], capture_output=True, timeout=120)
+    assert failed.returncode == 1 and b"image checksum mismatch" in failed.stderr, failed
     assert primary.acquire(True)
     history = Cluster(cfg, engine)
     history.head = replica.head

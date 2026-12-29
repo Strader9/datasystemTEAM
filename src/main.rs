@@ -99,6 +99,14 @@ fn run() -> Result<()> {
         return file_import::command(&mode.to_string_lossy(), args.collect());
     }
     #[cfg(target_os = "linux")]
+    if args.next_if(|s| s == "--scrub").is_some() {
+        let path = args.next().ok_or("expected database directory")?;
+        if args.next().is_some() {
+            return Err("expected database directory".into());
+        }
+        return storage::wal::scrub::run(Path::new(&path));
+    }
+    #[cfg(target_os = "linux")]
     if args.next_if(|s| s == "--verify-publication").is_some() {
         let path = args.next().ok_or("expected publication directory")?;
         if args.next().is_some() {

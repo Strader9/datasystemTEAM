@@ -187,8 +187,20 @@ with tempfile.TemporaryDirectory() as temp:
                 (state / "roles.json").write_text(json.dumps({str(os.getuid()): "writer"}))
                 work = root / f"work{i}"
                 work.mkdir()
+                test_engine = engine
+                if i == 1:
+                    # Hold the first scrub worker while a foreground commit is served.
+                    test_engine = root / "delayed-engine"
+                    test_engine.write_text("""#!/bin/sh
+if [ "$1" = "--scrub" ]; then
+  touch "$0.running"
+  while [ ! -e "$0.release" ]; do sleep 0.05; done
+fi
+exec "$(dirname "$0")/engine" "$@"
+""")
+                    test_engine.chmod(0o700)
                 service = subprocess.Popen([sys.executable, Path(__file__).with_name("gateway.py"),
-                    work, state, root / f"unused{i}", "--cluster", config, "--engine", engine])
+                    work, state, root / f"unused{i}", "--cluster", config, "--engine", test_engine])
                 services.append(service)
                 if i == 1:
                     def wait_for_shadow():
@@ -238,6 +250,21 @@ with tempfile.TemporaryDirectory() as temp:
                 time.sleep(.05)
             else:
                 raise AssertionError("idle gateway did not collect")
+            for _ in range(150):
+                if (root / "delayed-engine.running").exists():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("missing background scrub")
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(5)
+                    client.connect(str(state / "scale.sock"))
+                    client.sendall(b'{"sql":"INSERT INTO t VALUES(6)"}\n')
+                    with client.makefile("rb") as stream:
+                        assert json.loads(stream.readline())["status"]
+            finally:
+                (root / "delayed-engine.release").touch()
             journal = state / "audit.jsonl"
             for _ in range(100):
                 if '"scrub_verified"' in journal.read_text():
@@ -257,6 +284,7 @@ with tempfile.TemporaryDirectory() as temp:
             assert '"scrub_failed"' in journal.read_text() and b.get("head") == saved
             print("gateway takeover and idle silent corruption refusal OK")
         finally:
+            (root / "delayed-engine.release").touch()
             for service in services:
                 if service.poll() is None:
                     service.kill()

@@ -1,5 +1,7 @@
 //! Page-image redo for immutable files. Only the manifest is switched in place.
 use super::*;
+#[cfg(target_os = "linux")]
+pub mod scrub;
 use std::time::SystemTime;
 use tempfile::NamedTempFile;
 
@@ -71,6 +73,13 @@ fn mirror_comparison_checks_boundaries() {
 }
 
 fn load(base: &Path) -> Result<Option<Log>> {
+    // Preserve legacy and degraded recovery rules on a missing or bad pair.
+    #[cfg(target_os = "linux")]
+    if large_manifest(base)
+        && let Ok(log) = scrub::read_log(base)
+    {
+        return Ok(Some(log));
+    }
     Ok(inspect(base)?.map(|(log, _, _)| log))
 }
 
@@ -132,7 +141,10 @@ fn decode(b: &[u8]) -> Result<Log> {
     if b.len() < 8 || &b[..4] != b"DSW2" || b[4..8] != crc32fast::hash(&b[8..]).to_le_bytes() {
         return Err("invalid commit WAL checksum".into());
     }
-    let log: Log = serde_json::from_slice(&b[8..])?;
+    validate_log(serde_json::from_slice(&b[8..])?)
+}
+
+fn validate_log(log: Log) -> Result<Log> {
     if !generation_name(&log.generation)
         || log.files.iter().any(|(n, i)| {
             n.is_empty()
@@ -219,6 +231,28 @@ fn synced(base: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(tmp)
 }
 
+// Produce both temporary WALs from one bounded serialization buffer.
+struct WalPair<'a> {
+    files: &'a mut [NamedTempFile; 2],
+    hash: crc32fast::Hasher,
+}
+
+impl Write for WalPair<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        for file in &mut *self.files {
+            file.write_all(data)?;
+        }
+        self.hash.update(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        for file in &mut *self.files {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn prepare(base: &Path, published: &Path) -> Result<[NamedTempFile; 2]> {
     let generation = published
         .file_name()
@@ -229,7 +263,7 @@ pub(super) fn prepare(base: &Path, published: &Path) -> Result<[NamedTempFile; 2
     let redo = dir(base, &generation);
     fs::create_dir(&redo)?;
     File::create_new(redo.join(".journal"))?.sync_all()?;
-    let previous = load(base)?;
+    let mut previous = load(base)?;
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(published)? {
         let entry = entry?;
@@ -242,13 +276,13 @@ pub(super) fn prepare(base: &Path, published: &Path) -> Result<[NamedTempFile; 2
             .map_err(|_| "invalid filename")?;
         let dest = redo.join(&name);
         // Only link WAL to WAL, never WAL to live data.
-        let image = if let Some(old) = &previous
-            && let Some(img) = old.files.get(&name)
+        let image = if let Some(old) = &mut previous
+            && let Some(img) = old.files.remove(&name)
             && same_file::is_same_file(entry.path(), base.join(&old.generation).join(&name))
                 .unwrap_or(false)
             && fs::hard_link(dir(base, &old.generation).join(&name), &dest).is_ok()
         {
-            img.clone()
+            img
         } else {
             let output = File::create_new(&dest)?;
             let image = copy_pages(&entry.path(), std::io::BufWriter::new(&output))?;
@@ -260,11 +294,28 @@ pub(super) fn prepare(base: &Path, published: &Path) -> Result<[NamedTempFile; 2
     sync_directory(&redo)?;
     sync_directory(base)?;
     failpoint("after_frames");
-    let bytes = serde_json::to_vec(&Log { generation, files })?;
-    let mut data = b"DSW2".to_vec();
-    data.extend(crc32fast::hash(&bytes).to_le_bytes());
-    data.extend(bytes);
-    Ok([synced(base, &data)?, synced(base, &data)?])
+    drop(previous);
+    let mut pair = [commit_temp(base)?, commit_temp(base)?];
+    for file in &mut pair {
+        file.write_all(&[0; 8])?;
+    }
+    let mut sink = WalPair {
+        files: &mut pair,
+        hash: crc32fast::Hasher::new(),
+    };
+    {
+        let mut out = std::io::BufWriter::with_capacity(65536, &mut sink);
+        serde_json::to_writer(&mut out, &Log { generation, files })?;
+        out.flush()?;
+    }
+    let crc = sink.hash.finalize().to_le_bytes();
+    for file in &mut pair {
+        file.rewind()?;
+        file.write_all(b"DSW2")?;
+        file.write_all(&crc)?;
+        file.as_file().sync_all()?;
+    }
+    Ok(pair)
 }
 
 pub(super) fn publish(base: &Path, [primary, mirror]: [NamedTempFile; 2]) -> Result<()> {
@@ -337,8 +388,21 @@ fn verified(file: &Path, img: &Image) -> Result<bool> {
     if !file.is_file() {
         return Ok(false);
     }
-    let check = copy_pages(file, std::io::sink())?;
-    Ok(check.len == img.len && check.pages == img.pages)
+    let mut input = std::io::BufReader::new(File::open(file)?);
+    if input.get_ref().metadata()?.len() != img.len {
+        return Ok(false);
+    }
+    let mut buf = [0; PAGE_SIZE];
+    let mut left = img.len;
+    for expected in &img.pages {
+        let page = &mut buf[..left.min(PAGE_SIZE as u64) as usize];
+        input.read_exact(page)?;
+        if crc32fast::hash(page) != *expected {
+            return Ok(false);
+        }
+        left -= page.len() as u64;
+    }
+    Ok(left == 0 && input.read(&mut buf[..1])? == 0)
 }
 
 // During repair, unreadable media may still have a valid alternate page.
@@ -547,6 +611,29 @@ fn settled(base: &Path) -> Result<(Log, Vec<u8>)> {
     if !bytes.starts_with(b"DSW2") {
         return Err("verification requires a DSW2 commit".into());
     }
+    validate_layout(base, &m)?;
+    Ok((m, bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn large_manifest(base: &Path) -> bool {
+    fs::metadata(base.join("commit.wal")).is_ok_and(|m| m.len() >= 65536)
+}
+
+fn verification_log(base: &Path) -> Result<Log> {
+    #[cfg(target_os = "linux")]
+    if large_manifest(base) {
+        let log = scrub::read_log(base)?;
+        if fs::read(base.join("current-generation"))? != log.generation.as_bytes() {
+            return Err("incomplete commit, run --recover first".into());
+        }
+        validate_layout(base, &log)?;
+        return Ok(log);
+    }
+    Ok(settled(base)?.0)
+}
+
+fn validate_layout(base: &Path, m: &Log) -> Result<()> {
     for root in [base.join(&m.generation), dir(base, &m.generation)] {
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err("invalid generation directory".into());
@@ -570,7 +657,7 @@ fn settled(base: &Path) -> Result<(Log, Vec<u8>)> {
             }
         }
     }
-    Ok((m, bytes))
+    Ok(())
 }
 
 // This cache is supplied only by the owner of the private replica workspace.
@@ -582,7 +669,7 @@ pub fn verify_publication(base: &Path) -> Result<()> {
     let previous: BTreeMap<String, Stamp> = serde_json::from_reader(std::io::stdin().lock())?;
     let lock = File::open(base.join("publication.lock"))?;
     lock.lock_shared()?;
-    let (m, _) = settled(base)?;
+    let m = verification_log(base)?;
     let mut stamps = BTreeMap::new();
     let mut skipped = 0u64;
     let mut checked = 0u64;
@@ -636,7 +723,7 @@ pub fn verify_publication(base: &Path) -> Result<()> {
 pub fn verify(base: &Path) -> Result<usize> {
     let lock = File::open(base.join("publication.lock"))?;
     lock.lock_shared()?;
-    let (m, _) = settled(base)?;
+    let m = verification_log(base)?;
     for root in [base.join(&m.generation), dir(base, &m.generation)] {
         for (name, img) in &m.files {
             let path = root.join(name);
@@ -763,5 +850,11 @@ pub fn scrub(base: &Path) -> Result<usize> {
     }
     let writer = open_lock(&base.join("database.lock"))?;
     writer.lock()?;
-    repair(base, true)
+    let count = repair(base, true)?;
+    // Explicit recovery may be the only successful writer between crashes.
+    // Reuse the publication, snapshot and preparation guards used at commit.
+    let publication = open_lock(&base.join("publication.lock"))?;
+    publication.lock()?;
+    Transaction::reclaim(base, &current_generation(base)?)?;
+    Ok(count)
 }

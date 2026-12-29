@@ -52,8 +52,27 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
 
         next_gc = time.monotonic() + cluster.gc_interval if cluster else None
 
+        scrub = cluster.scrub_interval if cluster else 0
+        next_scrub = time.monotonic() + scrub
+        scan = None
+
+        def check_scan():
+            nonlocal scan, next_scrub
+            if scan is None or not scan.done():
+                return
+            try:
+                scan.result()
+            except Exception as error:
+                audit("scrub_failed", reason=type(error).__name__)
+                raise
+            scan = None
+            cluster.fence()
+            audit("scrub_verified")
+            next_scrub = time.monotonic() + scrub
+
         def refresh():
             nonlocal copied
+            check_scan()
             if cluster:
                 cluster.fence()
             if (db / "current-generation").read_text() != copied:
@@ -70,8 +89,6 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                 audit("replicated", **receipt)
 
         refresh()
-        scrub = cluster.scrub_interval if cluster else 0
-        next_scrub = time.monotonic() + scrub
         interval = cluster.gc_interval if cluster else 0
         if interval and not json.loads(cluster.head).get("gc_root"):
             audit("collection_waiting", reason="untracked history")
@@ -103,7 +120,7 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             if not stat.S_ISSOCK(endpoint.lstat().st_mode):
                 raise ValueError("unexpected endpoint file")
             endpoint.unlink()
-        with ThreadPoolExecutor(max_workers=1) as worker, socket.socket(socket.AF_UNIX) as listener:
+        with ThreadPoolExecutor(max_workers=2 if scrub else 1) as worker, socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(endpoint))
             endpoint.chmod(0o660)
             listener.listen(32)
@@ -111,15 +128,8 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             audit("ready")
             while True:
                 refresh()
-                if scrub and time.monotonic() >= next_scrub:
-                    try:
-                        checked("--verify", db)
-                    except (OSError, subprocess.SubprocessError) as error:
-                        audit("scrub_failed", reason=type(error).__name__)
-                        raise
-                    cluster.fence()
-                    audit("scrub_verified")
-                    next_scrub = time.monotonic() + scrub
+                if scrub and scan is None and time.monotonic() >= next_scrub:
+                    scan = worker.submit(checked, "--scrub", db)
                 if interval:
                     maintain()
                 try:
@@ -127,6 +137,7 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                 except socket.timeout:
                     continue
                 with conn:
+                    check_scan()
                     conn.settimeout(5)
                     pid, uid, _ = struct.unpack("3i", conn.getsockopt(
                         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
@@ -176,6 +187,7 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                     except (ValueError, AttributeError, OSError, subprocess.SubprocessError, RuntimeError):
                         status = "uncertain"
                         result = {"error": "outcome uncertain, inspect before retry"}
+                    check_scan()
                     audit("finished", status=status, **tag)
                     if cluster and status == "uncertain":
                         raise RuntimeError("uncertain outcome, discard private workspace")

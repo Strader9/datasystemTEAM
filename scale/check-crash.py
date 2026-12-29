@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,9 @@ def run(*args, sql="", phase=""):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    engine = shutil.copy(engine, Path(tmp) / Path(engine).name)
     db = Path(tmp) / "ledger"
+    peak_bytes = 0
     balances = [1000000] * 6
     entries = []
     values = ",".join(f"({i},{n})" for i, n in enumerate(balances))
@@ -41,10 +44,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 balances[dst] += qty
                 entries.append(f"{txn}\t{src}\t{dst}\t{qty}")
             run("--recover", db)
+            # This campaign owns the workspace and has no concurrent readers.
+            assert not list(db.glob(".snapshot-*")), txn
+            assert not list(db.glob(".pending-commit-*")), txn
+            assert len(list(db.glob(".generation-*"))) == len(list(db.glob(".redo-*"))) == 1, txn
+            size = sum(path.stat().st_size for path in db.rglob("*") if path.is_file())
+            peak_bytes = max(peak_bytes, size)
             run("--verify", db)
             actual = run(db, sql="SELECT id,amount FROM accounts ORDER BY id;"
                                  "SELECT id,src,dst,qty FROM journal ORDER BY id;")
             expected = ["id\tamount", *(f"{i}\t{n}" for i, n in enumerate(balances)),
                         "id\tsrc\tdst\tqty", *entries]
             assert actual == expected, (seed, txn, phase, actual, expected)
-    print("seed", seed, "transactions", txn + 1, "committed", len(entries))
+    print("seed", seed, "transactions", txn + 1, "committed", len(entries), "peak bytes", peak_bytes)

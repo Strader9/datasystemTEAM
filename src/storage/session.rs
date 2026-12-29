@@ -144,6 +144,7 @@ impl Session {
         }
         link_selected(&self.store.root, &tx.store.root, include)?;
         tx.store.writes.replace(writes.clone());
+        tx.store.compact_hot_tables()?;
         #[cfg(target_os = "wasi")]
         fs::write(
             "/access",

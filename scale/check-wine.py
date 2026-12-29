@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory() as tmp:
     def read(cycle):
         verify_snapshot(cycle, run(query * 20).splitlines(), 20)
 
+    scrub = os.environ.get("SCALE_SOAK_SCRUB") == "1"
+
+    def scan():
+        subprocess.run([engine, "--scrub", db], check=True, timeout=120)
+
     def backup(cycle):
         with tempfile.TemporaryDirectory(dir=root) as scratch:
             dest = Path(scratch) / "backup"
@@ -102,6 +107,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     victim.write_bytes(original[:len(original) // 2])
                 bad = subprocess.run([engine, "--verify", clone], capture_output=True, timeout=120)
                 assert bad.returncode == 1, bad
+                if scrub:
+                    failed = subprocess.run([engine, "--scrub", clone], capture_output=True, timeout=120)
+                    assert failed.returncode == 1, failed
                 crash = subprocess.run([engine, "--recover", clone], capture_output=True, timeout=120,
                                        env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": phase})
                 assert crash.returncode == 86, crash
@@ -137,6 +145,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with ThreadPoolExecutor(max_workers=14) as pool:
         for cycle in range(1, rounds + 1):
             jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read, cycle) for _ in range(4)]
+            if scrub:
+                jobs.insert(0, pool.submit(scan))
             if fault_interval and cycle % fault_interval == 0:
                 jobs.insert(0, pool.submit(interrupted, cycle))
             if backup_interval and cycle % backup_interval == 0:
