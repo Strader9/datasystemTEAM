@@ -70,6 +70,8 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                 audit("replicated", **receipt)
 
         refresh()
+        scrub = cluster.scrub_interval if cluster else 0
+        next_scrub = time.monotonic() + scrub
         interval = cluster.gc_interval if cluster else 0
         if interval and not json.loads(cluster.head).get("gc_root"):
             audit("collection_waiting", reason="untracked history")
@@ -109,6 +111,15 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             audit("ready")
             while True:
                 refresh()
+                if scrub and time.monotonic() >= next_scrub:
+                    try:
+                        checked("--verify", db)
+                    except (OSError, subprocess.SubprocessError) as error:
+                        audit("scrub_failed", reason=type(error).__name__)
+                        raise
+                    cluster.fence()
+                    audit("scrub_verified")
+                    next_scrub = time.monotonic() + scrub
                 if interval:
                     maintain()
                 try:

@@ -61,13 +61,44 @@ def compact(parts, marks=None, *, restore=False, destination=None):
                     fingerprint = hashlib.sha256()
                 start, count, active = pos + 1, 0, True
             end = part.find(b"]", start)
-            values = (tail + part[start:end if end >= 0 else None]).split(b",")
+            chunk = tail + part[start:end if end >= 0 else None]
+            if not manifest:
+                # Decode complete runs in C. Keep only the unfinished decimal
+                # across reads, even for many millions of checksums.
+                if end < 0:
+                    chunk, separator, tail = chunk.rpartition(b",")
+                    if len(tail) > 10:
+                        raise ValueError("oversize page checksum")
+                    if not separator:
+                        break
+                else:
+                    tail = b""
+                if chunk:
+                    if chunk.translate(None, b"0123456789,"):
+                        raise ValueError("invalid page checksum")
+                    numbers = json.loads(b"[" + chunk + b"]")
+                    if max(numbers) > 0xffffffff:
+                        raise ValueError("invalid page checksum")
+                    if count:
+                        fingerprint.update(b",")
+                    fingerprint.update(chunk)
+                    count += len(numbers)
+                    del numbers
+                elif count or end < 0:
+                    raise ValueError("empty page checksum")
+                if end < 0:
+                    break
+                fingerprints.append(fingerprint.digest())
+                meta.extend(str(count).encode())
+                active, start = False, end + 1
+                continue
+            values = chunk.split(b",")
             tail = values.pop() if end < 0 else b""
             if len(tail) > 66:
                 raise ValueError("oversize metadata element")
             if end >= 0 and not count and values == [b""]:
                 values = []
-            if values and manifest:
+            if values:
                 if any(not re.fullmatch(rb'"[0-9a-f]{64}"', v) for v in values):
                     raise ValueError("invalid page digest")
                 checksum.update((b", " if count else b"") + b", ".join(values))
@@ -76,19 +107,13 @@ def compact(parts, marks=None, *, restore=False, destination=None):
                 else:
                     marks.executemany("INSERT OR IGNORE INTO live VALUES (?)",
                                       ((bytes.fromhex(v[1:-1].decode()),) for v in values))
-            elif any(not re.fullmatch(rb"0|[1-9][0-9]{0,9}", v) or int(v) > 0xffffffff for v in values):
-                raise ValueError("invalid page checksum")
-            if not manifest and values:
-                fingerprint.update((b"," if count else b"") + b",".join(values))
+
             count += len(values)
             if end < 0:
                 break
-            if manifest:
-                checksum.update(b"]")
-                if not restore:
-                    vectors[previous.decode()] = count
-            if not manifest:
-                fingerprints.append(fingerprint.digest())
+            checksum.update(b"]")
+            if not restore:
+                vectors[previous.decode()] = count
             meta.extend(str(count).encode())
             active, start = False, end + 1
     if active:

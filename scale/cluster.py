@@ -22,6 +22,13 @@ import stream_meta
 from page_map import PageMap, tokens
 
 
+def descriptor_digest(refs):
+    checksum = hashlib.sha256()
+    for token in json.JSONEncoder(sort_keys=True).iterencode(refs):
+        checksum.update(token.encode())
+    return checksum.hexdigest()
+
+
 def enc(data):
     return base64.b64encode(data).decode()
 
@@ -47,6 +54,9 @@ class Cluster:
     def __init__(self, config, engine):
         self.serial = threading.Lock()
         self.verify_every = config.get("verify_every", 1)
+        self.scrub_interval = config.get("scrub_interval", 0)
+        if type(self.scrub_interval) is not int or self.scrub_interval < 0:
+            raise ValueError("invalid scrub_interval")
         self.shared_maps = config.get("shared_maps", False)
         if type(self.verify_every) is not int or self.verify_every < 1 or type(self.shared_maps) is not bool:
             raise ValueError("invalid publication policy")
@@ -254,7 +264,7 @@ class Cluster:
 
     def _expand(self, record, marks, destination):
         refs = record["refs"]
-        if digest(json.dumps(refs, sort_keys=True).encode()) != record["map_sha256"]:
+        if descriptor_digest(refs) != record["map_sha256"]:
             raise ValueError("damaged file descriptors")
         pages = {} if destination is None else destination
         for name, tags in refs.items():
@@ -670,17 +680,28 @@ class Cluster:
                 if self.shared_maps and name in previous["refs"]:
                     refs[name] = previous["refs"][name]
                     self.reused_vectors += 1
+                elif self.shared_maps:
+                    # Convert unchanged legacy vectors once on format upgrade.
+                    refs[name] = self._store_vector(previous["pages"][name])
                 else:
                     pages.vector(name).extend(previous["pages"][name])
                 self.skipped += log["files"][name]["pages"]
                 continue
             ids = pages.vector(name)
+            if self.shared_maps:
+                refs[name] = []
+                group = []
             with file.open("rb") as f:
                 while block := f.read(4096):
                     key = digest(block)
                     self.hashed += 1
                     known = (previous and previous["pages"].locate(key)) or pages.locate(key)
                     ids.extend((key,))
+                    if self.shared_maps:
+                        group.append(key)
+                        if len(group) == 2048:
+                            refs[name].extend(self._store_vector(group))
+                            group.clear()
                     if known:
                         continue
                     if self.renew and time.monotonic() >= self.renew and not self.acquire(True):
@@ -688,6 +709,8 @@ class Cluster:
                     pending["page/" + key] = block
                     if len(pending) == 64:
                         self.upload_batch(pending)
+            if self.shared_maps and group:
+                refs[name].extend(self._store_vector(group))
             if stamp != identity(file, log["files"][name]):
                 raise ValueError("redo changed during publication")
         self.upload_batch(pending)
@@ -698,10 +721,9 @@ class Cluster:
         writes = []
         self.advance_history(record, writes)
         if self.shared_maps:
-            for name, ids in pages.items():
-                refs[name] = self._store_vector(ids)
+            # Changed vectors were emitted directly while hashing the redo image.
             del record["pages"]
-            record.update(layout="refs1", refs=refs, map_sha256=digest(json.dumps(refs, sort_keys=True).encode()))
+            record.update(layout="refs1", refs=refs, map_sha256=descriptor_digest(refs))
         elif record.get("gc_root") or "track_from" in record:
             record["map_sha256"] = map_digest(pages)
         with (db / "commit.wal").open("rb") as source:

@@ -31,6 +31,45 @@ fn read_manifest(base: &Path, name: &str) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(e.into()),
     }
 }
+// A healthy primary is already resident. Compare its mirror with bounded
+// scratch space, including trailing bytes, before trusting the pair.
+fn manifest_matches(base: &Path, name: &str, expected: &[u8]) -> Result<bool> {
+    use std::io::{ErrorKind, Read};
+    let mut file = match File::open(base.join(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buffer = vec![0u8; 65536];
+    for chunk in expected.chunks(buffer.len()) {
+        match file.read_exact(&mut buffer[..chunk.len()]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
+#[cfg(test)]
+#[test]
+fn mirror_comparison_checks_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mirror");
+    let mut bytes = vec![7; 131073];
+    assert!(!manifest_matches(dir.path(), "mirror", &bytes).unwrap());
+    fs::write(&path, &bytes).unwrap();
+    assert!(manifest_matches(dir.path(), "mirror", &bytes).unwrap());
+    assert!(!manifest_matches(dir.path(), "mirror", &bytes[..131072]).unwrap());
+    bytes[65536] ^= 1;
+    assert!(!manifest_matches(dir.path(), "mirror", &bytes).unwrap());
+    fs::write(path, &bytes[..131072]).unwrap();
+    assert!(!manifest_matches(dir.path(), "mirror", &bytes).unwrap());
+}
+
 fn load(base: &Path) -> Result<Option<Log>> {
     Ok(inspect(base)?.map(|(log, _, _)| log))
 }
@@ -40,15 +79,14 @@ fn load(base: &Path) -> Result<Option<Log>> {
 fn inspect(base: &Path) -> Result<Option<(Log, Vec<u8>, bool)>> {
     let required = base.join(".wal-required").try_exists()?;
     let primary = read_manifest(base, "commit.wal")?;
-    let mirror = read_manifest(base, "commit.mirror")?;
     let present = primary.is_some();
     if let Some(b) = primary
         && let Ok(log) = decode(&b)
     {
-        let degraded = mirror.as_ref() != Some(&b);
+        let degraded = !manifest_matches(base, "commit.mirror", &b)?;
         return Ok(Some((log, b, degraded)));
     }
-    if let Some(b) = mirror {
+    if let Some(b) = read_manifest(base, "commit.mirror")? {
         let log = decode(&b)?;
         if let Some(pointer) = read_manifest(base, "current-generation")?
             && pointer != log.generation.as_bytes()
@@ -432,7 +470,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
     sync_directory(&root)?;
     if degraded {
         for name in ["commit.wal", "commit.mirror"] {
-            if read_manifest(base, name)?.as_ref() != Some(&bytes) {
+            if !manifest_matches(base, name, &bytes)? {
                 replace(synced(base, &bytes)?, &base.join(name))?;
                 sync_directory(base)?;
             }

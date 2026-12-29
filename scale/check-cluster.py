@@ -175,7 +175,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert sql(final, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n3\n"
         print("quorum takeover and stale writer rejection OK")
         # Two independent gateway workspaces never share database files.
-        cfg["gc_interval"] = 1
+        cfg.update(gc_interval=1, scrub_interval=1, shared_maps=True, verify_every=3)
         cfg["servers"] = urls[1:3]
         config = root / "cluster.json"
         config.write_text(json.dumps(cfg))
@@ -238,7 +238,24 @@ with tempfile.TemporaryDirectory() as temp:
                 time.sleep(.05)
             else:
                 raise AssertionError("idle gateway did not collect")
-            print("gateway takeover across private workspaces OK")
+            journal = state / "audit.jsonl"
+            for _ in range(100):
+                if '"scrub_verified"' in journal.read_text():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("idle gateway did not scrub")
+            saved = b.get("head")
+            ptr = next(work.glob("*/db/current-generation"))
+            victim = next((ptr.parent / ptr.read_text()).glob("*.schema"))
+            stamp = victim.stat()
+            payload = bytearray(victim.read_bytes())
+            payload[0] ^= 1
+            victim.write_bytes(payload)
+            os.utime(victim, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert service.wait(timeout=15) != 0
+            assert '"scrub_failed"' in journal.read_text() and b.get("head") == saved
+            print("gateway takeover and idle silent corruption refusal OK")
         finally:
             for service in services:
                 if service.poll() is None:

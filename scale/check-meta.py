@@ -1,5 +1,7 @@
 """Exercise compact metadata across every byte boundary and measure parser allocations."""
 import hashlib
+import os
+import time
 import json
 import sqlite3
 import tempfile
@@ -7,6 +9,7 @@ import tracemalloc
 import zlib
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from cluster import Cluster, digest
 from page_map import PageMap, tokens
@@ -97,6 +100,36 @@ with closing(sqlite3.connect(":memory:")) as cache:
     reject(compact, [raw[:raw.index(b"1"*64)]], cache)
 
 wal = envelope(b'{"files":{"a.rows":{"len":4097,"pages":[0,4294967295]},"b":{"len":0,"pages":[]}}}')
+# Simulate the object store to test a first publication spanning two full
+# reference blocks plus one partial block, without any prior page map.
+with tempfile.TemporaryDirectory() as scratch:
+    root = Path(scratch)
+    redo = root / ".redo-test"
+    redo.mkdir()
+    page = b"a" * 4096
+    with (redo / "rows").open("wb") as image:
+        for _ in range(4096):
+            image.write(page)
+        image.write(b"tail")
+    checks = [zlib.crc32(page)] * 4096 + [zlib.crc32(b"tail")]
+    log = dict(generation=".generation-test", files=dict(rows=dict(len=4096**2+4, pages=checks)))
+    (root / "commit.wal").write_bytes(envelope(json.dumps(log, separators=(",", ":")).encode()))
+    node = Cluster(dict(name="blocks", servers=["http://127.0.0.1:1"], shared_maps=True), "unused")
+    objects = {}
+    node.put = lambda key, value, conditions: objects.setdefault(key, value) == value
+    node.get = objects.get
+    node.call = lambda route, body: {"succeeded": True}
+    node.upload_batch = lambda pending: pending.clear()
+    with patch("cluster.subprocess.run"), patch("page_map.PageVector.__iter__", side_effect=AssertionError):
+        node.publish(root)
+    tags = json.loads(node.head)["refs"]["rows"]
+    assert len(tags) == 3 and tags[0] == tags[1] != tags[2]
+    assert node.manifest(node.head)["pages"]["rows"] == [digest(page)] * 4096 + [digest(b"tail")]
+
+for invalid in (b",1", b"1,", b"01,2", b"1,,2", b"-0,1", b"1, 2", b"1,2e0", b"1,4294967296"):
+    broken = envelope(wal[8:].replace(b"0,4294967295", invalid))
+    for parts in fragments(broken):
+        reject(wal_info, parts)
 for parts in fragments(wal):
     info, signature = wal_info(parts)
     assert info["files"]["a.rows"]["page_stamp"] == hashlib.sha256(b"0,4294967295").digest()
@@ -143,16 +176,19 @@ with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(str(Path(tmp)
             global crc
             data.write(part)
             crc = zlib.crc32(part, crc)
-        emit(b'{"files":{"a":{"len":4294967296,"pages":[')
-        for i in range(1024):
+        groups = int(os.environ.get("SCALE_WAL_GROUPS", "1024"))
+        assert groups > 0
+        emit(b'{"files":{"a":{"len":' + str(groups * 1024 * 4096).encode() + b',"pages":[')
+        for i in range(groups):
             emit((b"," if i else b"") + b",".join([b"3812950661"]*1024))
         emit(b"]}}}")
         data.seek(4)
         data.write(crc.to_bytes(4, "little"))
         data.seek(0)
         tracemalloc.start()
-        assert wal_info(blocks(data))[0]["files"]["a"]["pages"] == 1048576
+        started = time.monotonic()
+        assert wal_info(blocks(data))[0]["files"]["a"]["pages"] == groups * 1024
         peak = tracemalloc.get_traced_memory()[1]
         tracemalloc.stop()
-        print("WAL bytes", data.tell(), "Python peak", peak)
+        print("WAL bytes", data.tell(), "Python peak", peak, "seconds", time.monotonic() - started)
         assert peak < 4 << 20

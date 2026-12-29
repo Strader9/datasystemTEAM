@@ -91,7 +91,15 @@ with tempfile.TemporaryDirectory() as tmp:
                     phase = "after_repair_sync"
                 victim = next((clone / gen).glob("*.schema"))
                 original = victim.read_bytes()
-                victim.write_bytes(original[:len(original) // 2])
+                if (cycle // backup_interval // repair_every) % 4 < 2:
+                    # Same length and mtime, alternating live and redo copies.
+                    stamp = victim.stat()
+                    damaged = bytearray(original)
+                    damaged[(cycle // backup_interval) % len(original)] ^= 1
+                    victim.write_bytes(damaged)
+                    os.utime(victim, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                else:
+                    victim.write_bytes(original[:len(original) // 2])
                 bad = subprocess.run([engine, "--verify", clone], capture_output=True, timeout=120)
                 assert bad.returncode == 1, bad
                 crash = subprocess.run([engine, "--recover", clone], capture_output=True, timeout=120,
