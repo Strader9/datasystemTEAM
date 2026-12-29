@@ -749,6 +749,12 @@ python3 scale/isolated-solver.py --memory-mib 256 --cpu-seconds 300 --cores 1 --
 
 同一服务账户可统一设置 `--pool /private/scale-slots --slots 2 --wall-seconds 600`。采用本地文件锁限制同时运行的进程数，满载退出码为 75。所有启动者须使用同一私有目录和名额数。默认实际时间上限 600 秒，超时进程退出后锁自动释放。独立进程降低调度优先级并设置 CPU 亲和性、虚拟地址空间、CPU 时间和单文件大小上限。多个任务仍会竞争磁盘和内存，单文件限制不等同于总磁盘配额。check-isolation.py 在临时数据库限制写文件大小，检查失败后提交清单不变、恢复后旧数据可读，并在千万行求解期间发起普通写入。该检查未覆盖物理掉电、设备缓存失效或真实磁盘坏块。
 
+### 多场景真实数据回归
+
+Linux 手动兼容性工作流会下载下文列出的 UCI 共享单车、葡萄酒质量、家庭用电和银行营销数据。文件校验通过后，运行 `python3 scale/check-scenarios.py target/release/datasystem_team`，分别以逐小时骑行记录核对独立日表、按酒种筛选低评分样本并统计 pH、按年核对传感器缺测分钟和峰值功率。用电数据先在 Python 中按小时汇总，缺测不计为零功率读数。
+
+三个场景均对照独立计算结果，核验命令行查询和分页接口。在独立备份副本中注入保留时间戳的单比特错误，检查巡检拒绝、恢复后的结果及原库。工作流另跑银行行列授权、家庭用电配额求解与断点复用、葡萄酒数据并发争用测试。常规推送无需下载这些数据。
+
 ### 真实零售数据差分测试
 
 数据来源为 Chen, D. (2015). [Online Retail](https://doi.org/10.24432/C5BW33). UCI Machine Learning Repository，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。请在仓库根目录构建 release，使用安装了 openpyxl 的 Python 3 环境。
