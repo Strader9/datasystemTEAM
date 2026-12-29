@@ -8,6 +8,7 @@ import re
 import ssl
 import subprocess
 import time
+import threading
 import urllib.request
 import uuid
 
@@ -22,6 +23,11 @@ def digest(data):
 
 class Cluster:
     def __init__(self, config, engine):
+        self.serial = threading.Lock()
+        self.unsafe = False
+        self.gc_interval = config.get("gc_interval", 0)
+        if type(self.gc_interval) is not int or self.gc_interval < 0:
+            raise ValueError("invalid gc_interval")
         self.engine = engine
         self.servers = config["servers"]
         if not self.servers or not re.fullmatch("[A-Za-z0-9_-]+", config["name"]):
@@ -275,7 +281,11 @@ class Cluster:
             if self.history:
                 record.update(lineage=record["version"], seq=0, floor={"seq": 0},
                               history_limit=self.history)
+                if self.head is None:
+                    record["gc_root"] = True
             return
+        if old.get("gc_root"):
+            record["gc_root"] = True
         limit = old["history_limit"]
         if self.history is not None and self.history != limit:
             raise ValueError("history_limit differs from initialized retention policy")
@@ -291,6 +301,8 @@ class Cluster:
                     or step.get("seq") != floor["seq"] + 1
                     or not re.fullmatch("[0-9a-f]{32}", floor["version"])):
                 raise ValueError("broken retention chain")
+            if record.get("gc_root"):
+                writes.append(dict(request_put=dict(key=self.key("gc-floor"), value=enc(successor))))
             prefix = "wal/" + floor["version"]
             writes.extend([dict(request_delete_range=dict(key=self.key(link))),
                            dict(request_delete_range=dict(key=self.key(prefix + "/"),
@@ -298,7 +310,107 @@ class Cluster:
             floor = dict(seq=step["seq"], id=digest(successor), version=step["version"])
         record.update(lineage=old["lineage"], seq=seq, floor=floor, history_limit=limit)
 
+    def retained(self):
+        latest = json.loads(self.head)
+        if not latest.get("gc_root"):
+            raise ValueError("collection requires a tracked retention root")
+        floor = latest["floor"]
+        head = self.get("gc-floor")
+        if not head or digest(head) != floor.get("id", digest(self.head)):
+            raise ValueError("missing or damaged retention root")
+        parent = None
+        for seq in range(floor["seq"], latest["seq"] + 1):
+            if time.monotonic() >= self.renew:
+                self.fence()
+            node = json.loads(head)
+            if (node.get("seq") != seq or node.get("lineage") != latest["lineage"]
+                    or (parent and node.get("parent") != parent)):
+                raise ValueError("invalid retention chain")
+            yield head
+            if seq < latest["seq"]:
+                parent = digest(head)
+                head = self.get("next/" + parent)
+                if not head:
+                    raise ValueError("missing retained link")
+        if head != self.head:
+            raise ValueError("retention chain does not reach head")
+
+    def inventory(self, prefix):
+        start = self.key(prefix + "/")
+        while True:
+            if time.monotonic() >= self.renew:
+                self.fence()
+            reply = self.call("kv/range", dict(key=start, range_end=self.key(prefix + "0"),
+                              keys_only=True, limit="512", sort_target="KEY", sort_order="ASCEND"))
+            for row in reply.get("kvs", []):
+                raw = base64.b64decode(row["key"], validate=True)
+                yield raw[len(self.prefix):].decode(), row["mod_revision"]
+            if not reply.get("more"):
+                return
+            start = enc(raw + b"\x00")
+
+    def collect(self, *, dry_run=True):
+        with self.serial:
+            if self.unsafe:
+                raise RuntimeError("discard uncertain collector")
+            self.fence()
+            pages, versions = set(), set()
+            for head in self.retained():
+                record = self.manifest(head)
+                log = json.loads(self.read_wal(record)[8:])
+                if digest(json.dumps(record["pages"], sort_keys=True).encode()) != record["map_sha256"]:
+                    raise ValueError("damaged page map")
+                if set(log["files"]) != set(record["pages"]):
+                    raise ValueError("incomplete page map")
+                versions.add(record["version"])
+                for name, ids in record["pages"].items():
+                    if (len(ids) != (log["files"][name]["len"] + 4095) // 4096
+                            or any(not re.fullmatch("[a-f0-9]{64}", tag) for tag in ids)):
+                        raise ValueError("invalid page references")
+                    pages.update(ids)
+            counts = dict(versions=len(versions), live_pages=len(pages), pages=0, objects=0)
+            batch = []
+
+            def sweep():
+                if not batch or dry_run:
+                    batch.clear()
+                    return
+                checks = [self.compare("leader", self.token), self.compare("head", self.head)]
+                checks.extend(dict(key=self.key(name), target="MOD", result="EQUAL", mod_revision=rev)
+                              for name, rev in batch)
+                deletes = [dict(request_delete_range=dict(key=self.key(name))) for name, _ in batch]
+                # An uncertain delete must not race a later upload under this token.
+                self.unsafe = True
+                if not self.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded"):
+                    raise RuntimeError("collection fenced")
+                self.unsafe = False
+                batch.clear()
+
+            for prefix in ("page", "wal"):
+                for name, revision in self.inventory(prefix):
+                    if prefix == "page":
+                        if not re.fullmatch("page/[a-f0-9]{64}", name) or name[5:] in pages:
+                            continue
+                        counts["pages"] += 1
+                    else:
+                        match = re.fullmatch(r"wal/([a-f0-9]{32})/(?:[0-9]+|manifest/[a-f0-9]{64})", name)
+                        if not match or match[1] in versions:
+                            continue
+                        counts["objects"] += 1
+                    batch.append((name, revision))
+                    if len(batch) == 48:
+                        sweep()
+            sweep()
+            self.fence()
+            return counts
+
     def publish(self, db):
+        with self.serial:
+            if self.unsafe:
+                raise RuntimeError("discard uncertain collector")
+            self._publish(db)
+
+    def _publish(self, db):
         subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
         wal = (db / "commit.wal").read_bytes()
         if self.previous and self.previous.get("wal") == enc(wal):
@@ -330,16 +442,21 @@ class Cluster:
         record = dict(version=version, parent=parent, pages=pages)
         writes = []
         self.advance_history(record, writes)
+        if record.get("gc_root"):
+            record["map_sha256"] = digest(json.dumps(pages, sort_keys=True).encode())
         record["stream"] = self.upload_wal(version, wal)
         head = self.pack(record)
         if len(head) > 400000:
             raise ValueError("experimental cluster manifest limit")
         conditions = [self.compare("leader", self.token), self.compare("head", self.head)]
         writes.append({"request_put": {"key": self.key("head"), "value": enc(head)}})
+        if not parent and record.get("gc_root"):
+            writes.append(dict(request_put=dict(key=self.key("gc-floor"), value=enc(head))))
         if parent:
             link = "next/" + parent
             conditions.append(self.compare(link, None))
             writes.append({"request_put": {"key": self.key(link), "value": enc(head)}})
+        self.unsafe = True
         try:
             committed = self.call("kv/txn", {"compare": conditions, "success": writes}).get("succeeded")
         except (OSError, http.client.HTTPException, json.JSONDecodeError):
@@ -347,6 +464,7 @@ class Cluster:
             if self.get("head") != head or self.get("leader") != self.token:
                 raise
             committed = True
+        self.unsafe = False
         if not committed:
             raise RuntimeError("publication fenced")
         self.head = head

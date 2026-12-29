@@ -59,6 +59,8 @@ with tempfile.TemporaryDirectory() as temp:
             pass
         else:
             raise AssertionError("duplicate member accepted")
+        from check_gc import exercise as exercise_gc
+        exercise_gc(engine, root, cfg)
         if len(sys.argv) > 3:
             from real_cluster import exercise
             exercise(engine, root, cfg, Path(sys.argv[3]))
@@ -171,6 +173,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert sql(final, "SELECT id FROM t ORDER BY id;") == b"id\n1\n2\n3\n"
         print("quorum takeover and stale writer rejection OK")
         # Two independent gateway workspaces never share database files.
+        cfg["gc_interval"] = 1
         cfg["servers"] = urls[1:3]
         config = root / "cluster.json"
         config.write_text(json.dumps(cfg))
@@ -226,6 +229,13 @@ with tempfile.TemporaryDirectory() as temp:
                         assert result["status"]
                     else:
                         assert result["rows"] == [[1], [2], [3], [4], [5]]
+            for _ in range(100):
+                if any(json.loads(row)["event"] == "collection"
+                       for row in (state / "audit.jsonl").read_text().splitlines() if row.endswith("}")):
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("idle gateway did not collect")
             print("gateway takeover across private workspaces OK")
         finally:
             for service in services:

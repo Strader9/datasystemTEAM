@@ -27,7 +27,14 @@ fn redo_survives_interruption_before_and_after_pointer_switch() {
             format!("n\n{count}\n")
         );
     }
+    let unrelated = db.join(".pending-commit-user-note");
+    std::fs::write(&unrelated, "keep").unwrap();
     run("UPDATE t SET id=id WHERE id=99;");
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep");
+    assert!(!std::fs::read_dir(&db).unwrap().flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_string_lossy().starts_with(".pending-commit-") && entry.path() != unrelated
+    }));
     for prefix in [".snapshot-", ".generation-", ".redo-"] {
         let count = std::fs::read_dir(&db)
             .unwrap()

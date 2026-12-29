@@ -175,7 +175,7 @@ fn copy_open(file: File, mut dest: impl Write) -> Result<Image> {
 }
 
 fn synced(base: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
-    let mut tmp = NamedTempFile::new_in(base)?;
+    let mut tmp = commit_temp(base)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     Ok(tmp)
@@ -255,6 +255,17 @@ pub(super) fn cleanup(base: &Path, keep: &Path) -> Result<()> {
     for entry in fs::read_dir(base)? {
         let entry = entry?;
         let path = entry.path();
+        // Only reached with publication and exclusive preparation locks.
+        // Generic temporary files may belong to another subsystem.
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix(COMMIT_TEMP))
+                .is_some_and(|s| s.len() == 6 && valid_suffix(s))
+        {
+            let _ = fs::remove_file(&path);
+        }
         if entry.file_type()?.is_dir()
             && Some(&path) != active.as_ref()
             && entry
@@ -428,7 +439,7 @@ fn repair(base: &Path, full: bool) -> Result<usize> {
         }
     }
     require_wal(base)?;
-    let mut ptr = NamedTempFile::new_in(base)?;
+    let mut ptr = commit_temp(base)?;
     ptr.write_all(m.generation.as_bytes())?;
     ptr.as_file().sync_all()?;
     replace(ptr, &base.join("current-generation"))?;

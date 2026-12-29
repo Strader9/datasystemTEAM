@@ -69,6 +69,11 @@ jobs:
           (cd target/scale-etcd-test && apt-get download etcd-server && dpkg-deb -x etcd-server*.deb .)
           python3 scale/check-cluster.py target/release/datasystem_team target/scale-etcd-test/usr/bin/etcd
       - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
+        timeout-minutes: 60
+        run: |
+          curl -fsSL --retry 3 --max-time 120 https://archive.ics.uci.edu/static/public/186/wine+quality.zip -o target/uci-wine.zip
+          python3 scale/check-wine.py target/release/datasystem_team 10000 25
+      - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 90
         run: node scale/check-concurrency.mjs 100
       - run: node scale/check-stream.mjs 65536

@@ -49,6 +49,8 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             audit("interrupted_refresh")
         copied = None
 
+        next_gc = time.monotonic() + cluster.gc_interval if cluster else None
+
         def refresh():
             nonlocal copied
             if cluster:
@@ -64,6 +66,16 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                 audit("replicated", **receipt)
 
         refresh()
+        interval = cluster.gc_interval if cluster else 0
+        if interval and not json.loads(cluster.head).get("gc_root"):
+            audit("collection_disabled", reason="untracked history")
+            interval = 0
+
+        def maintain():
+            nonlocal next_gc
+            audit("collection", **cluster.collect(dry_run=False))
+            next_gc = time.monotonic() + interval
+
         endpoint = state / "scale.sock"
         if endpoint.exists():
             if not stat.S_ISSOCK(endpoint.lstat().st_mode):
@@ -77,9 +89,14 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
             audit("ready")
             while True:
                 refresh()
+                # Prefer idle time, but a continuously busy socket cannot starve cleanup.
+                if interval and time.monotonic() >= next_gc + interval:
+                    maintain()
                 try:
                     conn, _ = listener.accept()
                 except socket.timeout:
+                    if interval and time.monotonic() >= next_gc:
+                        maintain()
                     continue
                 with conn:
                     conn.settimeout(5)

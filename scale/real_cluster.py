@@ -30,6 +30,7 @@ def exercise(engine, root, config, retail):
                               ("rides", root / "rides.csv", 17379)):
         assert json.loads(run("--import-file", source, name, path))["count"] == count
     run(source, sql="CREATE TABLE dailychecks(id INT, rides INT);")
+    run(source, sql="CREATE TABLE sample(id INT, rides INT); INSERT INTO sample VALUES(1,987654321);")
     grouped = "SELECT dteday,SUM(cnt) AS n FROM rides GROUP BY dteday ORDER BY dteday;"
     totals = "SELECT COUNT(*) AS n,SUM(qty) AS units,SUM(price4*qty) AS net FROM sales;"
     expected = run(source, sql=totals)
@@ -56,6 +57,7 @@ def exercise(engine, root, config, retail):
     history.head = replica.head
     for i, value in enumerate(daily.values(), 1):
         run(source, sql=f"INSERT INTO dailychecks VALUES({i},{value});")
+        run(source, sql=f"UPDATE sample SET rides={value} WHERE id=1; OPTIMIZE TABLE sample;")
         primary.publish(source)
         assert primary.uploaded < 10
         if i == 5:
@@ -74,6 +76,12 @@ def exercise(engine, root, config, retail):
     assert replica.next_commit(primary.head) == primary.head
     assert history.next_commit(primary.head) == primary.head
     print("expired manifest removed, both catch-up paths OK", flush=True)
+    preview = primary.collect()
+    assert preview["pages"] > 0, preview
+    assert preview["versions"] == 6 and preview["live_pages"] > 5000
+    assert primary.collect(dry_run=False) == preview
+    assert primary.collect()["pages"] == 0
+    print("collection", preview, flush=True)
     new = root / "updated"
     replica.restore(new, replica.get("head"), old)
     assert replica.reused > 5000 and 0 < replica.fetched < 30

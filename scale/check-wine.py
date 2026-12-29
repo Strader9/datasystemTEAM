@@ -4,6 +4,7 @@ import csv
 from decimal import Decimal
 import hashlib
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,7 +16,8 @@ from zipfile import ZipFile
 source = Path("target/uci-wine.zip").read_bytes()
 assert hashlib.sha256(source).hexdigest() == "3ed56667f4b828242bd732d7d1dd7f2861e54432239d7fa63877014cbb0304d4"
 rounds = int(sys.argv[2])
-assert rounds > 0
+fault_interval = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+assert rounds > 0 and fault_interval >= 0
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     engine = shutil.copy(sys.argv[1], root / Path(sys.argv[1]).name)
@@ -43,13 +45,27 @@ with tempfile.TemporaryDirectory() as tmp:
         assert run(f"UPDATE tally SET n=n+{n},q=q+{q},ph=ph+{ph},balance=balance-{n} WHERE id=1;") == "UPDATE 1"
 
     query = "SELECT n,q,ph,balance FROM tally;\n"
-    def read():
+    # A reader may observe any subset of this round's eight atomic updates.
+    subsets = {(0, 0, 0)}
+    for delta in buckets:
+        subsets |= {tuple(a + b for a, b in zip(state, delta)) for state in subsets}
+
+    def interrupted(cycle):
+        phase = ("after_frames", "before_publish")[(cycle // fault_interval) % 2]
+        result = subprocess.run([engine, db], input=b"UPDATE tally SET balance=42 WHERE id=1;",
+                                env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": phase},
+                                capture_output=True, timeout=120)
+        assert result.returncode == 86, (cycle, result.stderr)
+
+    def read(cycle):
+        base = tuple((cycle - 1) * x for x in totals)
         lines = run(query * 20).splitlines()
         assert len(lines) == 40
         last = 0
         for line in lines[1::2]:
             n, q, ph, balance = map(int, line.split())
             assert n == -balance and n >= last and 0 <= q <= 10*n and 0 <= ph <= 500*n
+            assert (n - base[0], q - base[1], ph - base[2]) in subsets, (cycle, line)
             last = n
 
     # Bound telemetry memory even during multi-day runs. Include process startup.
@@ -69,9 +85,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 return (1 << bits) - 1
 
     start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=13) as pool:
         for cycle in range(1, rounds + 1):
-            jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read) for _ in range(4)]
+            jobs = [pool.submit(timed, write, b) for b in buckets] + [pool.submit(read, cycle) for _ in range(4)]
+            if fault_interval and cycle % fault_interval == 0:
+                jobs.insert(0, pool.submit(interrupted, cycle))
             for job in jobs:
                 elapsed = job.result()
                 if elapsed is not None:
@@ -90,4 +108,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(cycle, "rounds", 8 * cycle, "writes", 80 * cycle, "snapshots",
                       round(time.monotonic() - start, 2), "seconds",
                       "writer p99 <=", p99_upper(), "us, max", worst_us, "us",
+                      "crashes", cycle // fault_interval if fault_interval else 0,
                       "db bytes", size, "sampled peak", peak_bytes, flush=True)
+    # Let a sole writer reclaim the last interrupted transaction after all readers exit.
+    if fault_interval:
+        assert run("UPDATE tally SET balance=balance WHERE id=1;") == "UPDATE 1"
+        assert not list(db.glob(".pending-commit-*"))
+        assert not list(db.glob(".tmp*"))
+        assert tuple(map(int, run(query).splitlines()[1].split())) == tuple(
+            rounds * x for x in (*totals, -totals[0]))
+        assert run("", "--verify").startswith("VERIFY files=")
+        print("post-cleanup bytes", sum(f.stat().st_size for f in db.rglob("*") if f.is_file()))

@@ -249,7 +249,7 @@ impl Transaction {
             version.as_file().sync_all()?;
             version.persist(self.store.path(table, "revision"))?;
         }
-        let mut pointer = tempfile::NamedTempFile::new_in(&self.base)?;
+        let mut pointer = commit_temp(&self.base)?;
         let name = self
             .staged
             .path()
@@ -324,6 +324,14 @@ impl Transaction {
         }
         Ok(true)
     }
+}
+
+const COMMIT_TEMP: &str = ".pending-commit-";
+
+fn commit_temp(base: &Path) -> Result<tempfile::NamedTempFile> {
+    Ok(tempfile::Builder::new()
+        .prefix(COMMIT_TEMP)
+        .tempfile_in(base)?)
 }
 
 pub(crate) fn failpoint(name: &str) {
