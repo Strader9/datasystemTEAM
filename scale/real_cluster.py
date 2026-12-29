@@ -60,6 +60,8 @@ def exercise(engine, root, config, retail):
         run(source, sql=f"INSERT INTO dailychecks VALUES({i},{value});")
         run(source, sql=f"UPDATE sample SET rides={value} WHERE id=1; OPTIMIZE TABLE sample;")
         primary.publish(source)
+        print("replica hashed", primary.hashed, "reused", primary.skipped, "index bytes", primary.map_bytes, flush=True)
+        assert primary.skipped > 20000 and primary.hashed < 100
         assert primary.uploaded < 10
         if i == 5:
             break

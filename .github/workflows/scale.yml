@@ -73,7 +73,7 @@ jobs:
         timeout-minutes: 60
         run: |
           curl -fsSL --retry 3 --max-time 120 https://archive.ics.uci.edu/static/public/186/wine+quality.zip -o target/uci-wine.zip
-          python3 scale/check-wine.py target/release/datasystem_team 10000 25 50
+          python3 scale/check-wine.py target/release/datasystem_team 10000 25 50 4
       - if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 90
         run: node scale/check-concurrency.mjs 100

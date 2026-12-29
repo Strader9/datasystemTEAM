@@ -19,6 +19,7 @@ import urllib.request
 import uuid
 
 import stream_meta
+from page_map import PageMap, tokens
 
 
 def enc(data):
@@ -32,15 +33,21 @@ def digest(data):
 def map_digest(pages):
     # Preserve the existing JSON representation without a second full byte buffer.
     checksum = hashlib.sha256()
-    for piece in json.JSONEncoder(sort_keys=True).iterencode(pages):
+    for piece in tokens(pages):
         checksum.update(piece.encode())
     return checksum.hexdigest()
+
+
+def identity(path, image):
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, image["page_stamp"])
 
 
 class Cluster:
     def __init__(self, config, engine):
         self.serial = threading.Lock()
         self.upload_epoch = None
+        self.mark_revision = None
         self.delete_uncertain = False
         self.gc_seconds = config.get("gc_seconds", 300)
         if type(self.gc_seconds) is not int or self.gc_seconds < 1:
@@ -175,7 +182,10 @@ class Cluster:
         return enc((self.prefix + name).encode())
 
     def get(self, name):
-        rows = self.call("kv/range", {"key": self.key(name)}).get("kvs", [])
+        query = {"key": self.key(name)}
+        if self.mark_revision is not None:
+            query["revision"] = str(self.mark_revision)
+        rows = self.call("kv/range", query).get("kvs", [])
         return base64.b64decode(rows[0].get("value", "")) if rows else None
 
     def compare(self, name, value):
@@ -223,13 +233,13 @@ class Cluster:
                 raise ValueError("missing or damaged manifest chunk")
             yield part
 
-    def manifest(self, head, marks=None):
+    def manifest(self, head, marks=None, destination=None):
         record = json.loads(head)
         if "chunks" not in record:
             return record if marks is None else stream_meta.compact([head], marks)
         parts = self._pieces(record)
         if marks is not None or "map_sha256" in record:
-            full = stream_meta.compact(parts, marks, restore=marks is None)
+            full = stream_meta.compact(parts, marks, restore=marks is None, destination=destination)
         else:
             full = json.loads(b"".join(parts))
         if any(full.get(k) != v for k, v in record.items()
@@ -409,9 +419,13 @@ class Cluster:
             if self.unsafe:
                 raise RuntimeError("discard uncertain collector")
             view = copy.copy(self)
+            view.previous = None
             view.renew = float("inf")
         if not view.head:
             raise ValueError("no committed head")
+        view.head, view.mark_revision = view.latest()
+        if not view.head:
+            raise RuntimeError("collection superseded")
         view.fence()
         with tempfile.TemporaryDirectory(prefix="scale-mark-") as scratch:
             with closing(sqlite3.connect(str(Path(scratch) / "marks.db"))) as marks:
@@ -440,7 +454,8 @@ class Cluster:
                 versions, pages = marks.execute(
                     "SELECT sum(length(tag)=16),sum(length(tag)=32) FROM live").fetchone()
                 links = view.call("kv/range", dict(key=view.key("next/"), range_end=view.key("next0"),
-                                                  count_only=True))
+                                                  count_only=True, revision=str(view.mark_revision)))
+                view.mark_revision = None
                 if int(links.get("count", 0)) != versions - 1:
                     raise ValueError("untracked history links")
                 index_bytes = marks.execute("PRAGMA page_count").fetchone()[0] * 4096
@@ -450,24 +465,47 @@ class Cluster:
 
     def _sweep(self, view, marks, counts, dry_run, mark):
         batch = []
-        counts["caught_up"] = 0
+        counts["caught_up"] = counts["rebased"] = counts["retries"] = 0
         deadline = time.monotonic() + self.gc_seconds
 
         def catch_up():
             target = self.head
             if target == view.head:
                 return
-            # A successor may reference a previously orphaned page. Keep the
-            # old marks too and recheck pending deletes after marking each link.
-            while view.head != target:
-                if time.monotonic() >= deadline or view.expired(view.head, target):
-                    raise RuntimeError("collection superseded")
-                child = view.next_commit(target)
-                if json.loads(child).get("parent") != digest(view.head):
-                    raise RuntimeError("collection superseded")
-                mark(child)
-                view.head = child
-                counts["caught_up"] += 1
+            # Read one consistent MVCC revision even if retention advances
+            # during marking. Keep the index and inventory cursor across gaps.
+            if time.monotonic() >= deadline:
+                raise RuntimeError("collection superseded")
+            target, revision = view.latest()
+            view.mark_revision = revision
+            if not target or self.unsafe or view.get("leader") != view.token:
+                raise RuntimeError("collection fenced")
+            if view.expired(view.head, target):
+                view.head = target
+                kept = 0
+                for child in view.retained():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("collection superseded")
+                    mark(child)
+                    kept += 1
+                counts["rebased"] += 1
+                counts["caught_up"] += kept
+            else:
+                while view.head != target:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("collection superseded")
+                    child = view.next_commit(target)
+                    if json.loads(child).get("parent") != digest(view.head):
+                        raise RuntimeError("collection superseded")
+                    mark(child)
+                    view.head = child
+                    counts["caught_up"] += 1
+            node = json.loads(target)
+            links = view.call("kv/range", dict(key=view.key("next/"), range_end=view.key("next0"),
+                                              count_only=True, revision=str(revision)))
+            if int(links.get("count", 0)) != node["seq"] - node["floor"]["seq"]:
+                raise ValueError("untracked history links")
+            view.mark_revision = None
             for name, revision in batch.copy():
                 tag = bytes.fromhex(name.split("/")[1])
                 if marks.execute("SELECT 1 FROM live WHERE tag=?", (tag,)).fetchone():
@@ -475,10 +513,19 @@ class Cluster:
                     counts["pages" if name.startswith("page/") else "objects"] -= 1
 
         def flush():
+            while batch:
+                if attempt():
+                    return
+                if self.head == view.head or time.monotonic() >= deadline:
+                    raise RuntimeError("collection fenced")
+                counts["retries"] += 1
+            catch_up()
+
+        def attempt():
             catch_up()
             if not batch or dry_run:
                 batch.clear()
-                return
+                return True
             checks = [self.compare("leader", view.token), self.compare("head", view.head)]
             checks.extend(dict(key=self.key(name), target="MOD", result="EQUAL", mod_revision=rev)
                           for name, rev in batch)
@@ -486,17 +533,19 @@ class Cluster:
             # Capture the completed upload epoch, then release the mutex BEFORE
             # sending deletes. A racing writer changes the epoch before page reuse.
             with self.serial:
-                if self.unsafe or self.head != view.head:
+                if self.unsafe:
                     raise RuntimeError("collection superseded")
+                if self.head != view.head:
+                    return False
                 checks.append(self.compare("upload-epoch", self.upload_epoch))
             try:
                 ok = view.call("kv/txn", dict(compare=checks, success=deletes)).get("succeeded")
             except Exception:
                 self.delete_uncertain = True
                 raise
-            if not ok:
-                raise RuntimeError("collection fenced")
-            batch.clear()
+            if ok:
+                batch.clear()
+            return ok
 
         for prefix, pattern, counter in (
                 ("page", r"page/([a-f0-9]{64})", "pages"),
@@ -512,7 +561,8 @@ class Cluster:
                 if len(batch) == 48:
                     flush()
         flush()
-        view.fence()
+        if view.get("leader") != view.token:
+            raise RuntimeError("collection fenced")
         counts["index_bytes"] = marks.execute("PRAGMA page_count").fetchone()[0] * 4096
         return counts
 
@@ -526,6 +576,7 @@ class Cluster:
         subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
         with (db / "commit.wal").open("rb") as source:
             log, signature = stream_meta.wal_info(stream_meta.blocks(source))
+        self.uploaded = self.hashed = self.skipped = 0
         if self.previous and self.previous["signature"] == signature:
             self.fence()
             return
@@ -537,25 +588,35 @@ class Cluster:
             raise RuntimeError("publication fenced")
         self.upload_epoch = epoch
         redo = db / log["generation"].replace(".generation-", ".redo-")
-        known = {key for keys in self.previous["pages"].values() for key in keys} if self.previous else set()
-        pages = {}
+        previous = self.previous
+        pages = PageMap()
+        stamps = {}
         pending = {}
-        self.uploaded = 0
         for name in sorted(log["files"]):
-            ids = pages[name] = []
-            with (redo / name).open("rb") as f:
+            ids = pages.vector(name)
+            file = redo / name
+            stamp = stamps[name] = identity(file, log["files"][name])
+            if previous and stamp[1] and previous["stamps"].get(name) == stamp:
+                ids.extend(previous["pages"][name])
+                self.skipped += len(ids)
+                continue
+            with file.open("rb") as f:
                 while block := f.read(4096):
                     key = digest(block)
-                    ids.append(key)
-                    if key in known:
+                    self.hashed += 1
+                    known = (previous and previous["pages"].locate(key)) or pages.locate(key)
+                    ids.extend((key,))
+                    if known:
                         continue
                     if self.renew and time.monotonic() >= self.renew and not self.acquire(True):
                         raise RuntimeError("publication fenced")
-                    known.add(key)
                     pending["page/" + key] = block
                     if len(pending) == 64:
                         self.upload_batch(pending)
+            if stamp != identity(file, log["files"][name]):
+                raise ValueError("redo changed during publication")
         self.upload_batch(pending)
+        self.map_bytes = pages.finish()
         parent = digest(self.head) if self.head else None
         version = uuid.uuid4().hex
         record = dict(version=version, parent=parent, pages=pages)
@@ -591,18 +652,23 @@ class Cluster:
         if not committed:
             raise RuntimeError("publication fenced")
         self.head = head
-        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature)
+        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature,
+                             stamps=stamps)
 
     def restore(self, db, head, prior=None):
-        record = self.manifest(head)
+        pages = PageMap()
+        record = self.manifest(head, destination=pages)
+        if record["pages"] is not pages:
+            for name, ids in record["pages"].items():
+                pages.vector(name).extend(ids)
+            record["pages"] = pages
+        self.map_bytes = pages.finish()
         self.fetched = self.reused = self.linked = 0
-        old = {}
+        old = None
         if prior and self.previous:
             old_log = self.previous
             src = prior / old_log["generation"].replace(".generation-", ".redo-")
-            for name, ids in self.previous["pages"].items():
-                for i, key in enumerate(ids):
-                    old[key] = (src / name, i * 4096)
+            old = self.previous["pages"]
         db.mkdir(parents=True, exist_ok=True)
         pending_wal = db / ".receiving-wal"
         with pending_wal.open("xb") as out:
@@ -640,30 +706,32 @@ class Cluster:
                     self.reused += len(ids)
                     continue
             with (redo / name).open("xb") as out:
-                for i, key in enumerate(ids):
-                    if i % 64 == 0:
-                        batch = self.download_batch(list(dict.fromkeys(
-                            k for k in ids[i:i+64] if k not in old)))
-                    page = batch.get(key)
-                    if key in old:
-                        path, offset = old[key]
-                        try:
-                            with path.open("rb") as inp:
-                                inp.seek(offset)
-                                page = inp.read(4096)
-                        except OSError:
-                            pass
-                    if page and digest(page) == key:
-                        if key in old:
-                            self.reused += 1
-                    else:
-                        page = self.get("page/" + key)
-                        self.fetched += 1
-                    if not page or digest(page) != key:
-                        raise ValueError("missing or corrupt replica page")
-                    out.write(page)
+                stream = iter(ids)
+                while group := list(itertools.islice(stream, 64)):
+                    locations = {key: old.locate(key) if old is not None else None for key in group}
+                    batch = self.download_batch([k for k, pos in locations.items() if pos is None])
+                    for key in group:
+                        page = batch.get(key)
+                        if locations[key] is not None:
+                            filename, offset = locations[key]
+                            try:
+                                with (src / filename).open("rb") as inp:
+                                    inp.seek(offset)
+                                    page = inp.read(4096)
+                            except OSError:
+                                pass
+                            if page and digest(page) == key:
+                                self.reused += 1
+                            else:
+                                page = self.get("page/" + key)
+                                self.fetched += 1
+                        if not page or digest(page) != key:
+                            raise ValueError("missing or corrupt replica page")
+                        out.write(page)
+        stamps = {name: identity(redo / name, image) for name, image in log["files"].items()}
         pending_wal.replace(db / "commit.wal")
         for mode in ("--recover", "--verify"):
             subprocess.run([self.engine, mode, db], check=True, stdout=subprocess.DEVNULL)
         self.head = head
-        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature)
+        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature,
+                             stamps=stamps)

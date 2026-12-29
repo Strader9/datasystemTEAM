@@ -214,6 +214,40 @@ def exercise(engine, root, config):
     Cluster(long_cfg, engine).restore(rolled, busy.head)
     assert sql(rolled, "SELECT id FROM journal ORDER BY id;").splitlines()[-1] == b"2023"
     print("delayed delete fenced during upload, 24 successors verified", flush=True)
+    # Roll the entire retention window between a sweep's compare and delete.
+    # Neither the page inventory nor the disk mark set should be restarted.
+    short_cfg = dict(cfg, name="rolling", ttl=60)
+    rolling = Cluster(short_cfg, engine)
+    assert rolling.acquire()
+    feed = root / "feed"
+    sql(feed, "CREATE TABLE feed(id INT); INSERT INTO feed VALUES(0);")
+    rolling.publish(feed)
+    garbage = "page/" + digest(b"lost")
+    assert rolling.put(garbage, b"lost", [])
+    send = rolling.call
+    scans = []
+    pending_race = [True]
+
+    def race_commit(route, body):
+        if body.get("key") == rolling.key("page/"):
+            scans.append(1)
+        if pending_race and any(op.get("request_delete_range", {}).get("key") == rolling.key(garbage)
+                                for op in body.get("success", [])):
+            pending_race.pop()
+            for i in range(1, 7):
+                sql(feed, f"INSERT INTO feed VALUES({i});")
+                rolling.publish(feed)
+        return send(route, body)
+
+    rolling.call = race_commit
+    stats = rolling.collect(dry_run=False)
+    assert stats["rebased"] == stats["retries"] == len(scans) == 1, stats
+    assert rolling.get(garbage) is None
+    for i, head in enumerate(rolling.retained(), 5):
+        path = root / f"roll-{i}"
+        Cluster(short_cfg, engine).restore(path, head)
+        assert len(sql(path, "SELECT id FROM feed;").splitlines()) == i + 1
+    print("retention rollover continued in one sweep", stats, flush=True)
     assert active.put("gc-floor", b"broken", [])
     try:
         active.collect(dry_run=False)

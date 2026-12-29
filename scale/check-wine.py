@@ -18,7 +18,9 @@ assert hashlib.sha256(source).hexdigest() == "3ed56667f4b828242bd732d7d1dd7f2861
 rounds = int(sys.argv[2])
 fault_interval = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 backup_interval = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-assert rounds > 0 and min(fault_interval, backup_interval) >= 0
+repair_every = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+assert rounds > 0 and min(fault_interval, backup_interval, repair_every) >= 0
+assert backup_interval or not repair_every
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     engine = shutil.copy(sys.argv[1], root / Path(sys.argv[1]).name)
@@ -78,6 +80,27 @@ with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run([engine, *args], check=True, stdout=subprocess.DEVNULL, timeout=120)
             rows = subprocess.check_output([engine, dest / "db"], input=query, text=True, timeout=120)
             verify_snapshot(cycle, rows.splitlines(), 1)
+            if repair_every and (cycle // backup_interval) % repair_every == 0:
+                # Never mutate a potentially hard-linked backup or the live database.
+                clone = Path(shutil.copytree(dest / "db", Path(scratch) / "disposable"))
+                gen = (clone / "current-generation").read_text()
+                if (cycle // backup_interval // repair_every) % 2:
+                    gen = gen.replace(".generation-", ".redo-")
+                    phase = "after_redo_repair"
+                else:
+                    phase = "after_repair_sync"
+                victim = next((clone / gen).glob("*.schema"))
+                original = victim.read_bytes()
+                victim.write_bytes(original[:len(original) // 2])
+                bad = subprocess.run([engine, "--verify", clone], capture_output=True, timeout=120)
+                assert bad.returncode == 1, bad
+                crash = subprocess.run([engine, "--recover", clone], capture_output=True, timeout=120,
+                                       env={**os.environ, "DATASYSTEM_TEST_FAILPOINT": phase})
+                assert crash.returncode == 86, crash
+                for mode in ("--recover", "--verify"):
+                    subprocess.run([engine, mode, clone], check=True, stdout=subprocess.DEVNULL, timeout=120)
+                assert victim.read_bytes() == original
+                assert subprocess.check_output([engine, clone], input=query, text=True, timeout=120) == rows
 
     # Bound telemetry memory even during multi-day runs. Include process startup.
     histogram = [0] * 33
@@ -127,6 +150,7 @@ with tempfile.TemporaryDirectory() as tmp:
                       "window writes/s", round(sum(window) / (time.monotonic() - window_start), 1),
                       "crashes", cycle // fault_interval if fault_interval else 0,
                       "verified backups", cycle // backup_interval if backup_interval else 0,
+                      "interrupted repairs", cycle // backup_interval // repair_every if repair_every else 0,
                       "db bytes", size, "sampled peak", peak_bytes, flush=True)
                 window = [0] * len(histogram)
                 window_start = time.monotonic()

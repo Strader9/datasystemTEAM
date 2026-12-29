@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import zlib
+from page_map import record_tokens
 
 
 def blocks(file):
@@ -12,7 +13,7 @@ def blocks(file):
 
 def encoded(record):
     pending = bytearray()
-    for token in json.JSONEncoder(separators=(",", ":")).iterencode(record):
+    for token in record_tokens(record):
         pending.extend(token.encode())
         while len(pending) >= 131072:
             yield bytes(pending[:131072])
@@ -21,7 +22,7 @@ def encoded(record):
         yield bytes(pending)
 
 
-def compact(parts, marks=None, *, restore=False):
+def compact(parts, marks=None, *, restore=False, destination=None):
     # Only the flat page vectors can grow with the length of a single file.
     # Replace them with counts before decoding the remaining per-file metadata.
     meta = bytearray()
@@ -29,9 +30,10 @@ def compact(parts, marks=None, *, restore=False):
     count = 0
     tail = b""
     previous = None
-    vectors = {}
+    vectors = {} if destination is None else destination
     manifest = marks is not None or restore
     checksum = hashlib.sha256(b"{")
+    fingerprints = []
     for part in parts:
         start = 0
         while start < len(part):
@@ -50,8 +52,13 @@ def compact(parts, marks=None, *, restore=False):
                             raise ValueError("unordered page map")
                         checksum.update(b", ")
                     previous = key[1]
-                    vectors[previous.decode()] = [] if restore else 0
+                    if destination is not None:
+                        destination.vector(previous.decode())
+                    else:
+                        vectors[previous.decode()] = [] if restore else 0
                     checksum.update(b'"' + previous + b'": [')
+                if not manifest:
+                    fingerprint = hashlib.sha256()
                 start, count, active = pos + 1, 0, True
             end = part.find(b"]", start)
             values = (tail + part[start:end if end >= 0 else None]).split(b",")
@@ -71,6 +78,8 @@ def compact(parts, marks=None, *, restore=False):
                                       ((bytes.fromhex(v[1:-1].decode()),) for v in values))
             elif any(not re.fullmatch(rb"0|[1-9][0-9]{0,9}", v) or int(v) > 0xffffffff for v in values):
                 raise ValueError("invalid page checksum")
+            if not manifest and values:
+                fingerprint.update((b"," if count else b"") + b",".join(values))
             count += len(values)
             if end < 0:
                 break
@@ -78,6 +87,8 @@ def compact(parts, marks=None, *, restore=False):
                 checksum.update(b"]")
                 if not restore:
                     vectors[previous.decode()] = count
+            if not manifest:
+                fingerprints.append(fingerprint.digest())
             meta.extend(str(count).encode())
             active, start = False, end + 1
     if active:
@@ -90,6 +101,9 @@ def compact(parts, marks=None, *, restore=False):
         record["pages"] = vectors
         if checksum.hexdigest() != record["map_sha256"]:
             raise ValueError("damaged page map")
+    else:
+        for image, stamp in zip(record["files"].values(), fingerprints, strict=True):
+            image["page_stamp"] = stamp
     return record
 
 
