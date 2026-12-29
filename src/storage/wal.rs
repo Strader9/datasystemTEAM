@@ -535,6 +535,66 @@ fn settled(base: &Path) -> Result<(Log, Vec<u8>)> {
     Ok((m, bytes))
 }
 
+// This cache is supplied only by the owner of the private replica workspace.
+// Standalone verification, recovery and backups never consult it.
+#[cfg(target_os = "linux")]
+pub fn verify_publication(base: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    type Stamp = (u64, u64, u64, i64, i64, u32);
+    let previous: BTreeMap<String, Stamp> = serde_json::from_reader(std::io::stdin().lock())?;
+    let lock = File::open(base.join("publication.lock"))?;
+    lock.lock_shared()?;
+    let (m, _) = settled(base)?;
+    let mut stamps = BTreeMap::new();
+    let mut skipped = 0u64;
+    let mut checked = 0u64;
+    for (name, img) in &m.files {
+        let mut checksum = crc32fast::Hasher::new();
+        for page in &img.pages {
+            checksum.update(&page.to_le_bytes());
+        }
+        let fingerprint = checksum.finalize();
+        for (side, root) in [
+            ("live", base.join(&m.generation)),
+            ("redo", dir(base, &m.generation)),
+        ] {
+            let path = root.join(name);
+            let key = format!("{side}/{name}");
+            let stamp = || -> Result<Stamp> {
+                let s = fs::symlink_metadata(&path)?;
+                if !s.is_file() || s.len() != img.len {
+                    return Err("invalid publication image".into());
+                }
+                Ok((
+                    s.dev(),
+                    s.ino(),
+                    s.len(),
+                    s.mtime(),
+                    s.mtime_nsec(),
+                    fingerprint,
+                ))
+            };
+            let current = stamp()?;
+            if current.1 != 0 && previous.get(&key) == Some(&current) {
+                skipped += img.len;
+            } else {
+                if !verified(&path, img)? || current != stamp()? {
+                    return Err(format!("publication checksum mismatch: {}", path.display()).into());
+                }
+                checked += img.len;
+            }
+            stamps.insert(key, current);
+        }
+    }
+    serde_json::to_writer(
+        std::io::stdout().lock(),
+        &serde_json::json!({
+            "generation":m.generation,"stamps":stamps,"checked":checked,"skipped":skipped
+        }),
+    )?;
+    Ok(())
+}
+
 pub fn verify(base: &Path) -> Result<usize> {
     let lock = File::open(base.join("publication.lock"))?;
     lock.lock_shared()?;

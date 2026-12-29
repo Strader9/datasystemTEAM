@@ -19,7 +19,7 @@ class PageMap(dict):
         self.db.execute("PRAGMA journal_mode=OFF")
         self.db.execute("CREATE TABLE refs(file INTEGER, pos INTEGER, tag BLOB NOT NULL,"
                         " PRIMARY KEY(file,pos)) WITHOUT ROWID")
-        self.db.execute("CREATE INDEX by_tag ON refs(tag)")
+        self.db.execute("CREATE INDEX by_tag ON refs(substr(tag,1,8))")
         self.names = []
 
     def vector(self, name):
@@ -30,8 +30,9 @@ class PageMap(dict):
         return self[name]
 
     def locate(self, tag):
-        row = self.db.execute("SELECT file,pos FROM refs WHERE tag=? LIMIT 1",
-                              (bytes.fromhex(tag),)).fetchone()
+        raw = bytes.fromhex(tag)
+        row = self.db.execute("SELECT file,pos FROM refs WHERE substr(tag,1,8)=? AND tag=? LIMIT 1",
+                              (raw[:8], raw)).fetchone()
         return (self.names[row[0]], row[1] * 4096) if row else None
 
     def finish(self):

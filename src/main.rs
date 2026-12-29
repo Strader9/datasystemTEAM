@@ -98,6 +98,14 @@ fn run() -> Result<()> {
     {
         return file_import::command(&mode.to_string_lossy(), args.collect());
     }
+    #[cfg(target_os = "linux")]
+    if args.next_if(|s| s == "--verify-publication").is_some() {
+        let path = args.next().ok_or("expected publication directory")?;
+        if args.next().is_some() {
+            return Err("expected publication directory".into());
+        }
+        return storage::wal::verify_publication(Path::new(&path));
+    }
     #[cfg(not(target_os = "wasi"))]
     if args.next_if(|s| s == "--verify").is_some() {
         let usage = "expected --verify DATABASE";

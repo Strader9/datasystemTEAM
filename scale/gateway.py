@@ -62,7 +62,8 @@ def serve(db, state, archive, engine, keyfile=None, cluster=None):
                     copied = (db / "current-generation").read_text()
                     audit("replicated", generation=copied, uploaded=cluster.uploaded,
                           hashed_pages=cluster.hashed, skipped_pages=cluster.skipped,
-                          map_bytes=cluster.map_bytes)
+                          map_bytes=cluster.map_bytes, checked_bytes=cluster.checked,
+                          cached_bytes=cluster.cached, reused_vectors=cluster.reused_vectors)
                     return
                 receipt = standby.publish(db, archive, checked)
                 copied = receipt["generation"]

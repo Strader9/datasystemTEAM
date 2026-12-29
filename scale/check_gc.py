@@ -1,6 +1,7 @@
 """Exercise interrupted mark/sweep in a disposable etcd namespace."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import subprocess
 import threading
 from cluster import Cluster, digest
@@ -255,6 +256,54 @@ def exercise(engine, root, config):
         pass
     else:
         raise AssertionError("collected with corrupt root")
+    vectors = dict(cfg, name="vectors", history_limit=1, shared_maps=True, verify_every=3, ttl=90)
+    node = Cluster(vectors, engine)
+    assert node.acquire()
+    source = root / "vectors"
+    sql(source, "CREATE TABLE feed(id INT);")
+    for i in range(24):
+        sql(source, f"INSERT INTO feed VALUES({i});")
+        node.publish(source)
+        if i % 3 == 0:
+            assert node.cached == 0 and node.checked > 0
+        if i % 5 == 4:
+            node.collect(dry_run=False)
+    saved = node.head
+    live = source / node.previous["generation"]
+    victim = next(f for f in live.iterdir() if f.is_file() and f.stat().st_size)
+    stat = victim.stat()
+    data = victim.read_bytes()
+    victim.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    os.utime(victim, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    try:
+        node.publish(source)
+    except subprocess.CalledProcessError:
+        assert node.get("head") == saved
+    else:
+        raise AssertionError("scheduled scrub missed silent damage")
+    subprocess.check_call([engine, "--recover", source], stdout=subprocess.DEVNULL)
+    node.publish(source)
+    orphan = "refs/" + digest(b"x" * 32)
+    assert node.put(orphan, b"x" * 32, [])
+    node.collect(dry_run=False)
+    assert node.get(orphan) is None
+    for i, head in enumerate(node.retained()):
+        path = root / f"vector-{i}"
+        Cluster(vectors, engine).restore(path, head)
+        assert sql(path, "SELECT id FROM feed;").decode().splitlines() == ["id", *map(str, range(23 + i))]
+    tag = next(t for tags in json.loads(saved)["refs"].values() for t in tags)
+    assert node.put("refs/" + tag, b"bad", [])
+    assert node.put(orphan, b"x" * 32, [])
+    for operation in (lambda: node.collect(dry_run=False),
+                      lambda: Cluster(vectors, engine).restore(root / "invalid", saved)):
+        try:
+            operation()
+        except ValueError as error:
+            assert "reference block" in str(error)
+        else:
+            raise AssertionError("accepted damaged reference block")
+    assert node.get(orphan) is not None
+    print("periodic scrub, shared map rollover and corruption refusal OK", flush=True)
     # Reproduce an older bounded history with no gc-floor or map fingerprints.
     legacy = Cluster(dict(cfg, name="upgrade"), engine)
     assert legacy.acquire()

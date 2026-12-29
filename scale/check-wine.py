@@ -119,6 +119,11 @@ with tempfile.TemporaryDirectory() as tmp:
             if count * 100 >= total * 99:
                 return (1 << bits) - 1
 
+    # Sample after all subprocesses have exited. An interrupted publication may
+    # still leave staging files until the next successful writer.
+    budget = int(os.environ.get("SCALE_SOAK_MAX_BYTES", "0"))
+    fd_dir = Path("/proc/self/fd")
+    initial_fds = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
     window = [0] * len(histogram)
     start = window_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=14) as pool:
@@ -141,6 +146,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert run("", "--recover") == "RECOVER repaired_files=0"
                 size = sum(f.stat().st_size for f in db.rglob("*") if f.is_file())
                 peak_bytes = max(size, peak_bytes)
+                if budget and size > budget:
+                    raise AssertionError((cycle, "database bytes", size, budget))
+                if initial_fds is not None:
+                    current = len(list(fd_dir.iterdir()))
+                    assert current <= initial_fds + 4, (cycle, "driver descriptors", current, initial_fds)
                 if cycle % 500 and cycle != rounds:
                     continue
                 print(cycle, "rounds", 8 * cycle, "writes", 80 * cycle, "snapshots",

@@ -8,6 +8,7 @@ import zlib
 from contextlib import closing
 from pathlib import Path
 
+from cluster import Cluster, digest
 from page_map import PageMap, tokens
 from stream_meta import blocks, compact, encoded, wal_info
 
@@ -46,6 +47,8 @@ tracemalloc.start()
 published = PageMap()
 published.vector("unique").extend(f"{i:064x}" for i in range(100000))
 logical = published.finish()
+assert logical < 8 << 20
+assert published.locate(f"{100001:064x}") is None
 assert published.locate(f"{99999:064x}") == ("unique", 99999 * 4096)
 assert sum(map(len, tokens(published))) == len('{"unique": []}') + 100000 * 68 - 2
 peak = tracemalloc.get_traced_memory()[1]
@@ -53,6 +56,24 @@ tracemalloc.stop()
 print("publish map bytes", logical, "Python peak", peak)
 assert peak < 4 << 20
 del published
+
+# Force a version-private chunked descriptor, including empty files and
+# many files sharing one block. No etcd process needed for this round trip.
+objects = {}
+node = object.__new__(Cluster)
+node.get = objects.get
+node.compare = lambda key, value: None
+node.put = lambda key, value, conditions: objects.setdefault(key, value) == value
+tags = node._store_vector(iter(["a" * 64]))
+refs = {str(i): tags for i in range(2200)}
+refs["empty"] = []
+header = node.pack(dict(version="v", lineage="test", refs=refs, layout="refs1",
+                        map_sha256=digest(json.dumps(refs, sort_keys=True).encode())))
+assert len(json.loads(header)["chunks"]) >= 2
+expanded = node.manifest(header)["pages"]
+assert expanded["empty"] == [] and expanded["2199"] == ["a" * 64]
+objects.pop(next(key for key in objects if key.startswith("wal/")))
+reject(node.manifest, header)
 
 pages = {"a.rows": [], "b.rows": ["f" * 64, "1" * 64], "c.rows": ["f" * 64]}
 manifest = dict(pages=pages, map_sha256=hashlib.sha256(json.dumps(pages).encode()).hexdigest())

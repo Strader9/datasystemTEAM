@@ -56,11 +56,20 @@ def exercise(engine, root, config, retail):
     assert primary.acquire(True)
     history = Cluster(cfg, engine)
     history.head = replica.head
+    primary.shared_maps = True
+    primary.verify_every = 3
     for i, value in enumerate(daily.values(), 1):
         run(source, sql=f"INSERT INTO dailychecks VALUES({i},{value});")
         run(source, sql=f"UPDATE sample SET rides={value} WHERE id=1; OPTIMIZE TABLE sample;")
         primary.publish(source)
         print("replica hashed", primary.hashed, "reused", primary.skipped, "index bytes", primary.map_bytes, flush=True)
+        print("kernel checked", primary.checked, "cached", primary.cached, "reused vectors", primary.reused_vectors, flush=True)
+        if i > 1:
+            assert primary.reused_vectors and primary.map_bytes < 100000
+        if i in (2, 3, 5):
+            assert primary.cached > 100000000 and primary.checked < 1000000
+        else:
+            assert primary.cached == 0
         assert primary.skipped > 20000 and primary.hashed < 100
         assert primary.uploaded < 10
         if i == 5:

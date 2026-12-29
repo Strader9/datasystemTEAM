@@ -46,6 +46,13 @@ def identity(path, image):
 class Cluster:
     def __init__(self, config, engine):
         self.serial = threading.Lock()
+        self.verify_every = config.get("verify_every", 1)
+        self.shared_maps = config.get("shared_maps", False)
+        if type(self.verify_every) is not int or self.verify_every < 1 or type(self.shared_maps) is not bool:
+            raise ValueError("invalid publication policy")
+        self.verify_round = 0
+        self.proof = {}
+        self.checked = self.cached = self.reused_vectors = 0
         self.upload_epoch = None
         self.mark_revision = None
         self.delete_uncertain = False
@@ -233,12 +240,54 @@ class Cluster:
                 raise ValueError("missing or damaged manifest chunk")
             yield part
 
+    def _store_vector(self, ids):
+        stream = iter(ids)
+        tags = []
+        while group := list(itertools.islice(stream, 2048)):
+            block = bytes.fromhex("".join(group))
+            tag = digest(block)
+            key = "refs/" + tag
+            if not self.put(key, block, [self.compare(key, None)]) and self.get(key) != block:
+                raise ValueError("damaged shared reference block")
+            tags.append(tag)
+        return tags
+
+    def _expand(self, record, marks, destination):
+        refs = record["refs"]
+        if digest(json.dumps(refs, sort_keys=True).encode()) != record["map_sha256"]:
+            raise ValueError("damaged file descriptors")
+        pages = {} if destination is None else destination
+        for name, tags in refs.items():
+            count = 0
+            if marks is None:
+                ids = [] if destination is None else destination.vector(name)
+            for tag in tags:
+                if not re.fullmatch("[a-f0-9]{64}", tag):
+                    raise ValueError("invalid reference block id")
+                block = self.get("refs/" + tag)
+                if not block or len(block) % 32 or len(block) > 65536 or digest(block) != tag:
+                    raise ValueError("missing or damaged reference block")
+                items = (block[i:i+32] for i in range(0, len(block), 32))
+                if marks is not None:
+                    marks.execute("INSERT OR IGNORE INTO live VALUES (?)", (b"R" + bytes.fromhex(tag),))
+                    marks.executemany("INSERT OR IGNORE INTO live VALUES (?)", ((v,) for v in items))
+                else:
+                    ids.extend(v.hex() for v in items)
+                count += len(block) // 32
+            if destination is None:
+                pages[name] = count if marks is not None else ids
+        return dict(record, pages=pages)
+
     def manifest(self, head, marks=None, destination=None):
         record = json.loads(head)
         if "chunks" not in record:
+            if "refs" in record:
+                return self._expand(record, marks, destination)
             return record if marks is None else stream_meta.compact([head], marks)
         parts = self._pieces(record)
-        if marks is not None or "map_sha256" in record:
+        if record.get("layout") == "refs1":
+            full = self._expand(json.loads(b"".join(parts)), marks, destination)
+        elif marks is not None or "map_sha256" in record:
             full = stream_meta.compact(parts, marks, restore=marks is None, destination=destination)
         else:
             full = json.loads(b"".join(parts))
@@ -261,7 +310,7 @@ class Cluster:
             if not self.put(name, part, [self.compare(name, None)]) and self.get(name) != part:
                 raise ValueError("manifest collision")
             chunks.append(tag)
-        stub = {k: v for k, v in record.items() if k not in ("pages", "wal", "stream")}
+        stub = {k: v for k, v in record.items() if k not in ("pages", "wal", "stream", "refs")}
         if "lineage" in record:
             stub["private_chunks"] = True
         return json.dumps(dict(stub, chunks=chunks)).encode()
@@ -507,7 +556,7 @@ class Cluster:
                 raise ValueError("untracked history links")
             view.mark_revision = None
             for name, revision in batch.copy():
-                tag = bytes.fromhex(name.split("/")[1])
+                tag = (b"R" if name.startswith("refs/") else b"") + bytes.fromhex(name.split("/")[1])
                 if marks.execute("SELECT 1 FROM live WHERE tag=?", (tag,)).fetchone():
                     batch.remove((name, revision))
                     counts["pages" if name.startswith("page/") else "objects"] -= 1
@@ -549,12 +598,13 @@ class Cluster:
 
         for prefix, pattern, counter in (
                 ("page", r"page/([a-f0-9]{64})", "pages"),
+                ("refs", r"refs/([a-f0-9]{64})", "objects"),
                 ("wal", r"wal/([a-f0-9]{32})/(?:[0-9]+|manifest/[a-f0-9]{64})", "objects")):
             for name, revision in view.inventory(prefix):
                 catch_up()
                 match = re.fullmatch(pattern, name)
                 if not match or marks.execute("SELECT 1 FROM live WHERE tag=?",
-                                              (bytes.fromhex(match[1]),)).fetchone():
+                                              ((b"R" if prefix == "refs" else b"") + bytes.fromhex(match[1]),)).fetchone():
                     continue
                 counts[counter] += 1
                 batch.append((name, revision))
@@ -573,9 +623,28 @@ class Cluster:
             self._publish(db)
 
     def _publish(self, db):
-        subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
+        if self.verify_every == 1:
+            subprocess.run([self.engine, "--verify", db], check=True, stdout=subprocess.DEVNULL)
         with (db / "commit.wal").open("rb") as source:
             log, signature = stream_meta.wal_info(stream_meta.blocks(source))
+        self.checked = 2 * sum(image["len"] for image in log["files"].values())
+        self.cached = self.reused_vectors = 0
+        if self.verify_every > 1:
+            previous = self.previous
+            trusted = {}
+            if previous and self.verify_round % self.verify_every:
+                for name, image in log["files"].items():
+                    if previous["stamps"].get(name, (None,))[-1] == image["page_stamp"]:
+                        for side in ("live/", "redo/"):
+                            if side + name in self.proof:
+                                trusted[side + name] = self.proof[side + name]
+            self.proof = {}
+            receipt = json.loads(subprocess.check_output([self.engine, "--verify-publication", db],
+                                                        input=json.dumps(trusted).encode()))
+            if receipt["generation"] != log["generation"]:
+                raise ValueError("generation changed during verification")
+            self.checked, self.cached = receipt["checked"], receipt["skipped"]
+            self.verify_round += 1
         self.uploaded = self.hashed = self.skipped = 0
         if self.previous and self.previous["signature"] == signature:
             self.fence()
@@ -590,16 +659,22 @@ class Cluster:
         redo = db / log["generation"].replace(".generation-", ".redo-")
         previous = self.previous
         pages = PageMap()
+        refs = {}
         stamps = {}
         pending = {}
         for name in sorted(log["files"]):
-            ids = pages.vector(name)
             file = redo / name
             stamp = stamps[name] = identity(file, log["files"][name])
-            if previous and stamp[1] and previous["stamps"].get(name) == stamp:
-                ids.extend(previous["pages"][name])
-                self.skipped += len(ids)
+            if (previous and stamp[1] and previous["stamps"].get(name) == stamp
+                    and ((self.shared_maps and name in previous["refs"]) or previous["pages"].get(name) is not None)):
+                if self.shared_maps and name in previous["refs"]:
+                    refs[name] = previous["refs"][name]
+                    self.reused_vectors += 1
+                else:
+                    pages.vector(name).extend(previous["pages"][name])
+                self.skipped += log["files"][name]["pages"]
                 continue
+            ids = pages.vector(name)
             with file.open("rb") as f:
                 while block := f.read(4096):
                     key = digest(block)
@@ -622,7 +697,12 @@ class Cluster:
         record = dict(version=version, parent=parent, pages=pages)
         writes = []
         self.advance_history(record, writes)
-        if record.get("gc_root") or "track_from" in record:
+        if self.shared_maps:
+            for name, ids in pages.items():
+                refs[name] = self._store_vector(ids)
+            del record["pages"]
+            record.update(layout="refs1", refs=refs, map_sha256=digest(json.dumps(refs, sort_keys=True).encode()))
+        elif record.get("gc_root") or "track_from" in record:
             record["map_sha256"] = map_digest(pages)
         with (db / "commit.wal").open("rb") as source:
             record["stream"] = self.upload_wal(version, source)
@@ -652,11 +732,14 @@ class Cluster:
         if not committed:
             raise RuntimeError("publication fenced")
         self.head = head
-        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature,
-                             stamps=stamps)
+        if self.verify_every > 1:
+            self.proof = receipt["stamps"]
+        self.previous = dict(pages=pages, refs=record.get("refs", {}), generation=log["generation"],
+                             signature=signature, stamps=stamps)
 
     def restore(self, db, head, prior=None):
         pages = PageMap()
+        self.proof = {}
         record = self.manifest(head, destination=pages)
         if record["pages"] is not pages:
             for name, ids in record["pages"].items():
@@ -733,5 +816,5 @@ class Cluster:
         for mode in ("--recover", "--verify"):
             subprocess.run([self.engine, mode, db], check=True, stdout=subprocess.DEVNULL)
         self.head = head
-        self.previous = dict(pages=record["pages"], generation=log["generation"], signature=signature,
-                             stamps=stamps)
+        self.previous = dict(pages=pages, refs=record.get("refs", {}), generation=log["generation"],
+                             signature=signature, stamps=stamps)
